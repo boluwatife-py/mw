@@ -45,7 +45,8 @@ jobs:
         run: |
           $lib = "mbedtls/build/library/Release/mbedcrypto.lib"
           if (-not (Test-Path $lib)) { throw "missing $lib" }
-          $dump = & dumpbin /directives $lib
+          $dump = (& dumpbin /directives $lib) -join "`n"
+          ($dump -split "`n" | Select-String 'DEFAULTLIB:') | Write-Host
           if ($dump -match 'DEFAULTLIB:MSVCRT') {
             throw "mbedTLS was built with /MD; the app links /MT"
           }
