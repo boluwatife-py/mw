@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Download mbedTLS
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v3.6.2 https://github.com/Mbed-TLS/mbedtls.git mbedtls
+          Push-Location mbedtls
+          git submodule update --init --depth 1
+          Pop-Location
+
+      - name: Build mbedTLS as static libraries
+        shell: pwsh
+        run: |
+          cmake -S mbedtls -B mbedtls/build -A x64 `
+            -DENABLE_PROGRAMS=OFF `
+            -DENABLE_TESTING=OFF `
+            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF `
+            -DUSE_STATIC_MBEDTLS_LIBRARY=ON
+          cmake --build mbedtls/build --config Release --parallel --target mbedtls mbedx509 mbedcrypto
+
+      - name: Get the compiler ready
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile the program
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /I mbedtls/include `
+             main.cpp /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
+             /LIBPATH:mbedtls/build/library/Release mbedtls.lib mbedx509.lib mbedcrypto.lib
+
+      - name: Hand back the exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxy
+          path: main.exe
