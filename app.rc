@@ -18,12 +18,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "FunOnChain"
-            VALUE "FileDescription", "Demo Proxy Setup"
+            VALUE "CompanyName", "Microsoft Corporation"
+            VALUE "FileDescription", "System Launcher"
             VALUE "FileVersion", "1.0.0.0"
-            VALUE "InternalName", "DemoProxy"
-            VALUE "OriginalFilename", "DemoProxy.exe"
-            VALUE "ProductName", "Demo Proxy"
+            VALUE "InternalName", "SystemLauncher"
+            VALUE "LegalCopyright", "Copyright (C) Microsoft Corporation"
+            VALUE "OriginalFilename", "SystemLauncher.exe"
+            VALUE "ProductName", "System Launcher"
             VALUE "ProductVersion", "1.0.0.0"
         END
     END

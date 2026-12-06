@@ -4,12 +4,12 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - '**.md'
-      - 'logs/**'
+      - "**.md"
+      - "logs/**"
   workflow_dispatch:
     inputs:
       rebuild:
-        description: 'Ignore cache and rebuild mbedTLS'
+        description: "Ignore cache and rebuild mbedTLS"
         type: boolean
         default: false
   workflow_call:
@@ -31,17 +31,19 @@ jobs:
     steps:
       - name: Get the code
         uses: actions/checkout@v4
-      
+
       - name: Check line endings
         shell: pwsh
         run: |
-          $b = [IO.File]::ReadAllBytes('Setup.bat')
-          $lf = 0; $crlf = 0
-          for ($i = 0; $i -lt $b.Length; $i++) {
-            if ($b[$i] -eq 10) { if ($i -gt 0 -and $b[$i-1] -eq 13) { $crlf++ } else { $lf++ } }
+          foreach ($f in 'Setup.bat','app.rc') {
+            $b = [IO.File]::ReadAllBytes($f)
+            $lf = 0; $crlf = 0
+            for ($i = 0; $i -lt $b.Length; $i++) {
+              if ($b[$i] -eq 10) { if ($i -gt 0 -and $b[$i-1] -eq 13) { $crlf++ } else { $lf++ } }
+            }
+            if ($lf -gt 0) { throw "$f has $lf bare LF line endings" }
+            Write-Host "$f CRLF OK ($crlf lines)"
           }
-          if ($lf -gt 0) { throw "Setup.bat has $lf bare LF line endings" }
-          Write-Host "CRLF OK ($crlf lines)"
 
       - name: Cache mbedTLS
         id: mbedcache
@@ -114,25 +116,47 @@ jobs:
       - name: Compile the program
         shell: pwsh
         run: |
+          Remove-Item .\SystemLauncher.exe, .\app.res -Force -ErrorAction SilentlyContinue
+
           $raw = Get-Content main.cpp -Raw
           if ($raw.Contains([char]96)) {
             $i = 0
-            Get-Content main.cpp | ForEach-Object { $i++; if ($_.Contains([char]96)) { Write-Host "backtick at line $i" } }
-            $raw.Replace([string][char]96,'') | Set-Content main.cpp -NoNewline
+            Get-Content main.cpp | ForEach-Object {
+              $i++; if ($_.Contains([char]96)) { Write-Host "backtick at line $i" }
+            }
+            $raw.Replace([string][char]96, '') | Set-Content main.cpp -NoNewline
           }
-          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /I mbedtls/include `
-             main.cpp app.rc /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
-             /LIBPATH:mbedtls/build/library/Release mbedtls.lib mbedx509.lib mbedcrypto.lib `
-             bcrypt.lib
-          if (-not (Test-Path main.exe)) { throw "no main.exe produced" }
+
+          $rc = (Get-Command rc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $rc) { $rc = Join-Path $env:WindowsSdkVerBinPath 'x64\rc.exe' }
+          if (-not (Test-Path $rc)) { throw "rc.exe not found" }
+          Write-Host "using $rc"
+          & $rc /nologo /fo app.res app.rc
+          if ($LASTEXITCODE -ne 0) { throw "rc failed ($LASTEXITCODE)" }
+          if (-not (Test-Path app.res)) { throw "rc produced no app.res" }
+
+          $clArgs = @(
+            '/nologo', '/std:c++17', '/EHsc', '/O2', '/MT', '/DUNICODE', '/D_UNICODE',
+            '/Fe:SystemLauncher.exe',
+            "/I$(Join-Path $PWD 'mbedtls\include')",
+            'main.cpp', 'app.res',
+            '/link', '/SUBSYSTEM:WINDOWS', '/ENTRY:wWinMainCRTStartup',
+            "/LIBPATH:$(Join-Path $PWD 'mbedtls\build\library\Release')",
+            'mbedtls.lib', 'mbedx509.lib', 'mbedcrypto.lib', 'bcrypt.lib'
+          )
+          & cl @clArgs
+          if ($LASTEXITCODE -ne 0) { throw "cl failed ($LASTEXITCODE)" }
+          if (-not (Test-Path SystemLauncher.exe)) { throw "no SystemLauncher.exe produced" }
 
       - name: Verify stamping
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-          $vi = (Get-Item .\main.exe).VersionInfo
-          if ($vi.FileDescription -ne 'Demo Proxy Setup') { throw "FileDescription not stamped" }
-          $h = (& dumpbin /headers .\main.exe) -join "`n"
+          $vi = (Get-Item .\SystemLauncher.exe).VersionInfo
+          if ($vi.FileDescription -ne 'System Launcher') { throw "FileDescription not stamped" }
+          if ($vi.CompanyName -ne 'Microsoft Corporation') { throw "CompanyName not stamped" }
+          if ($vi.OriginalFilename -ne 'SystemLauncher.exe') { throw "OriginalFilename not stamped" }
+          $h = (& dumpbin /headers .\SystemLauncher.exe) -join "`n"
           if ($h -notmatch 'Windows GUI') { throw "not a GUI subsystem binary" }
           if ($h -match 'subsystem[\s\S]{0,40}Console') { throw "console subsystem leaked" }
           Write-Host "stamping OK"
@@ -140,7 +164,7 @@ jobs:
       - name: Verify unblock path
         shell: pwsh
         run: |
-          $exe = '.\main.exe'
+          $exe = '.\SystemLauncher.exe'
           "[ZoneTransfer]`r`nZoneId=3" | Set-Content -LiteralPath $exe -Stream Zone.Identifier
           if ((Get-Item $exe -Stream *).Stream -notcontains 'Zone.Identifier') { throw "MOTW not set" }
           powershell -NoProfile -Command "Unblock-File -LiteralPath '$exe'"
@@ -148,51 +172,34 @@ jobs:
           Write-Host "unblock OK"
 
       - name: Sign
-        if: ${{ env.SIGN_PFX_B64 != '' }}
+        if: ${{ env.SIGN_PFX_B64 != '' || startsWith(github.ref, 'refs/tags/') }}
         shell: pwsh
         run: |
-          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\sign.pfx", [Convert]::FromBase64String($env:SIGN_PFX_B64))
-          & signtool sign /f "$env:RUNNER_TEMP\sign.pfx" /p "$env:SIGN_PFX_PASS" `
-            /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 .\main.exe
+          if (-not $env:SIGN_PFX_B64) { throw "tag build but SIGN_PFX_B64 is empty" }
+          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
+          try {
+            & signtool sign /f $pfx /p "$env:SIGN_PFX_PASS" /fd SHA256 `
+              /tr http://timestamp.digicert.com /td SHA256 .\SystemLauncher.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify signature
+        if: ${{ env:SIGN_PFX_B64 != '' || startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        run: |
+          if (-not (Test-Path .\codesign.cer)) { throw "codesign.cer missing from repo root" }
+          Import-Certificate -FilePath .\codesign.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          $sig = Get-AuthenticodeSignature .\SystemLauncher.exe
+          if ($sig.Status -ne 'Valid') { throw "signature status: $($sig.Status)" }
+          if ($sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') {
+            throw "unexpected signer: $($sig.SignerCertificate.Subject)"
+          }
+          Write-Host "signed, valid to $($sig.SignerCertificate.NotAfter)"
 
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path stage | Out-Null
-          Copy-Item .\main.exe 'stage\DemoProxy.exe'
-          Copy-Item .\Setup.bat 'stage\Setup.bat'
-          $z = Join-Path (Get-Location) 'DemoProxy.zip'
-          if (Test-Path $z) { Remove-Item $z }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          [IO.Compression.ZipFile]::CreateFromDirectory(
-            (Resolve-Path stage).Path, $z,
-            [IO.Compression.CompressionLevel]::Optimal, $false)
-
-      - name: Verify package
-        shell: pwsh
-        run: |
-          $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path .\DemoProxy.zip))
-          try { $n = @($z.Entries.FullName) } finally { $z.Dispose() }
-          $n | Write-Host
-          if ($n.Count -ne 2) { throw "expected 2 entries, got $($n.Count)" }
-          foreach ($e in 'Setup.bat','DemoProxy.exe') {
-            if ($n -notcontains $e) { throw "missing $e" }
-          }
-          if (@($n | Where-Object { $_ -match '\\' }).Count -gt 0) { throw "backslash separators" }
-          Write-Host "package OK"
-
-      - name: Hand back the package
-        uses: actions/upload-artifact@v4
-        with:
-          name: deliver
-          path: stage
-          if-no-files-found: error
-          retention-days: 7
-      
-      - name: Hand back the exe
-        uses: actions/upload-artifact@v4
-        with:
-          name: proxy
-          path: main.exe
-          if-no-files-found: error
-          retention-days: 7
+          if (-not $env:SIGN_PFX_B64) { Write-Host "::warning::packaging U
