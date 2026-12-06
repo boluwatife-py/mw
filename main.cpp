@@ -639,7 +639,8 @@ static std::string rw(const std::string &s)
         bool hit = false;
         if (s.compare(i, f.size(), f) == 0)
         {
-            bool abs2 = i >= 2 && s[i - 1] == '/' && s[i - 2] == '/';
+            bool abs2 = (i >= 2 && s[i - 1] == '/' && s[i - 2] == '/') ||
+                        (i >= 4 && s[i - 1] == '/' && s[i - 2] == '\\' && s[i - 3] == '/' && s[i - 4] == '\\');
             bool www = i >= 4 && s.compare(i - 4, 4, "www.") == 0;
             bool bad = i >= 1 && (s[i - 1] == '/' || s[i - 1] == '-' || isw((unsigned char)s[i - 1]) ||
                                   (s[i - 1] == '.' && !www));
@@ -862,6 +863,7 @@ static void relay(Tls &a, Tls &b)
 /* ---------- handler ---------- */
 static void bad(Tls &c)
 {
+    dbg("-> 502");
     c.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
 }
 
@@ -870,12 +872,18 @@ static void handle(SOCKET raw)
     Tls c;
     c.s = raw;
     if (!c.up(&g_srvConf))
+    {
+        dbg("client tls failed");
         return;
+    }
     std::string buf, head;
     for (;;)
     {
         if (!readHead(c, buf, head))
+        {
+            dbg("client request read failed");
             break;
+        }
         Req r;
         size_t s1 = head.find(' ');
         size_t s2 = s1 == std::string::npos ? std::string::npos : head.find(' ', s1 + 1);
@@ -909,6 +917,7 @@ static void handle(SOCKET raw)
             hh.ai_socktype = SOCK_STREAM;
             if (getaddrinfo(host.c_str(), "443", &hh, &ai) || !ai)
             {
+                dbg("upstream dns failed");
                 failed = true;
                 break;
             }
@@ -917,6 +926,7 @@ static void handle(SOCKET raw)
             freeaddrinfo(ai);
             if (!ok)
             {
+                dbg("upstream connect failed");
                 if (up != INVALID_SOCKET)
                     closesocket(up);
                 failed = true;
@@ -926,6 +936,7 @@ static void handle(SOCKET raw)
             u->s = up;
             if (!u->up(&g_cliConf, host.c_str()))
             {
+                dbg("upstream tls failed");
                 failed = true;
                 break;
             }

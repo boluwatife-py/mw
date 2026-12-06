@@ -236,7 +236,10 @@ jobs:
 
                     $body = Get-Content $r.body -Raw -ErrorAction SilentlyContinue
                     $h = Get-Content $r.hdr -Raw -ErrorAction SilentlyContinue
-                    if ($body -and $body -notmatch 'sbuzz\.site') { Ok 'no upstream hostname left in body' } else { No 'body still references sbuzz.site' }
+                    if ($body -and $body -notmatch 'sbuzz\.site') { Ok 'no upstream hostname left in body' } else {
+                      No 'body still references sbuzz.site'
+                      [regex]::Matches($body, '.{40}sbuzz\.site.{40}') | ForEach-Object { $_.Value } | Select-Object -First 10 | Out-File "$log\body.hits.txt"
+                    }
                     if ($h -match '(?im)^content-length:') { Ok 'Content-Length present on text response' } else { No 'Content-Length missing on text response' }
                     if ($h -match '(?im)^transfer-encoding:') { No 'Transfer-Encoding leaked on buffered text response' } else { Ok 'no Transfer-Encoding on text response' }
                     if ($h -match '(?im)^content-encoding:') { No 'Content-Encoding present on identity body' } else { Ok 'no Content-Encoding' }
@@ -287,7 +290,7 @@ jobs:
                     curl.exe -s -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://funonchain.site/'
                   }
                   $codes -join ' ' | Out-File "$log\concurrency.txt"
-                  $badc = @($codes | Where-Object { $_ -notmatch '^[23]' })
+                  $badc = @($codes | Where-Object { $_ -notmatch 'code=[23]' })
                   if ($badc.Count -eq 0) { Ok '16 concurrent requests all served' } else { No "$($badc.Count)/16 concurrent requests failed" }
 
                   $pid0 = [int](Get-Content "$log\pid.txt")
@@ -308,7 +311,7 @@ jobs:
                   if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { No '443 still listening after stop' } else { Ok '443 released after stop' }
                   netstat -ano | Select-String ':443' | Out-File "$log\netstat.stop.txt"
 
-                  "TOTAL: $($script.f) failure(s), $($script.k) skipped" | Tee-Object $s -Append
+                  "TOTAL: $($script:f) failure(s), $($script:k) skipped" | Tee-Object $s -Append
                   if ($script:f -gt 0) { exit 1 }
 
             - name: Collect diagnostics
