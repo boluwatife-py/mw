@@ -67,6 +67,14 @@ jobs:
             throw "proxy never started listening on 443 (exit=$($p.ExitCode))"
           }
           "listening, pid=$($p.Id)" | Out-File "$log\start.txt"
+            
+      - name: Dump proxy log
+        if: failure()
+        shell: pwsh
+        run: |
+            Get-Content C:\ProgramData\demo-proxy\startup.log -ErrorAction SilentlyContinue
+            Get-ChildItem C:\ProgramData\demo-proxy -ErrorAction SilentlyContinue | Select Name,Length
+            netstat -ano | Select-String ':443'    
 
       - name: Install assertions
         shell: pwsh
