@@ -231,6 +231,15 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     if (mbedtls_pk_write_key_pem(&lk, buf.data(), buf.size()) < 0)
         goto out;
     leafKey.assign((char *)buf.data());
+    {
+        mbedtls_pk_context chk;
+        mbedtls_pk_init(&chk);
+        int pr = mbedtls_pk_parse_key(&chk, (const unsigned char *)leafKey.c_str(), leafKey.size() + 1,
+                                      nullptr, 0, mbedtls_ctr_drbg_random, &g_drbg);
+        mbedtls_pk_free(&chk);
+        if (pr)
+            goto out;
+    }
     ok = true;
 out:
     mbedtls_x509write_crt_free(&crt);
@@ -1042,13 +1051,24 @@ static bool install()
         dbg("mkcert failed");
         return false;
     }
+    dbg("write material");
+    if (!wr(g_data + L"ca.pem", ca) || !wr(g_data + L"ca.key", cak) ||
+        !wr(g_data + L"leaf.key", lfk))
+    {
+        dbg("write material failed");
+        return false;
+    }
     dbg("store_add");
     if (!store_add(ca))
     {
         dbg("store_add failed");
         return false;
     }
-    wr(g_data + L"leaf.pem", lf + ca);      // was: wr(g_data + L"leaf.pem", lf);
+    if (!wr(g_data + L"leaf.pem", lf + ca))
+    {
+        dbg("write leaf failed");
+        return false;
+    }
     firefox(true);
     std::wstring t = L"schtasks /create /tn " + std::wstring(TASK) + L" /tr \"\\\"" + g_self +
                      L"\\\"\" /sc onstart /ru SYSTEM /rl highest /f >nul 2>&1";
@@ -1125,7 +1145,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     for (int i = 0; i < 12 && !port_free(443); i++)
         Sleep(250);
     if (!port_free(443))
+    {
+        dbg("port 443 busy");
         return 1;
+    }
+    dbg("port free");
 
     mbedtls_x509_crt_init(&g_leafCrt);
     mbedtls_pk_init(&g_leafKey);
@@ -1135,8 +1159,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         if (mbedtls_x509_crt_parse(&g_leafCrt, (const unsigned char *)lp.c_str(), lp.size() + 1) ||
             mbedtls_pk_parse_key(&g_leafKey, (const unsigned char *)lk.c_str(), lk.size() + 1,
                                  nullptr, 0, mbedtls_ctr_drbg_random, &g_drbg))
+        {
+            dbg("cert material load failed");
             return 1;
+        }
     }
+    dbg("cert loaded");
 
     mbedtls_ssl_config_init(&g_srvConf);
     mbedtls_ssl_config_defaults(&g_srvConf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
@@ -1165,7 +1193,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     a.sin_port = htons(443);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, 128))
+    {
+        dbg("bind/listen failed");
         return 1;
+    }
     dbg("listening");
     wr(g_pidf, std::to_string(GetCurrentProcessId()));
 
