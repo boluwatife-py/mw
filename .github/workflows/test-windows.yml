@@ -204,18 +204,18 @@ jobs:
 
                   function Fetch([string]$name, [string]$url, [string[]]$extra = @()) {
                     $o = "$log\$name.body"; $h = "$log\$name.hdr"; $e = "$log\$name.err"
-                    $a = @('-sS','-o',$o,'-D',$h,'-w','%{http_code} %{size_download}','--cacert',$ca,'--connect-timeout','15','--max-time','60') + $extra + $url
+                    $a = @('-sS','-o',$o,'-D',$h,'-w','%{http_code} %{size_download}','--cacert',$ca,'--ssl-no-revoke','--connect-timeout','15','--max-time','60') + $extra + $url
                     $r = (& curl.exe @a 2>$e) -join ' '
                     $p = $r.Trim().Split(' ')
                     [pscustomobject]@{ code = [int]$p[0]; size = [int]$p[1]; body = $o; hdr = $h; err = $e }
                   }
 
-                  & curl.exe -sv --cacert $ca --max-time 60 "$base/" -o NUL 2> "$log\tls.trace"
+                  & curl.exe -sv --cacert $ca --ssl-no-revoke --max-time 60 "$base/" -o NUL 2> "$log\tls.trace"
                   if ($LASTEXITCODE -eq 0) { Ok 'TLS verifies against installed CA' }
                   else {
                     No "TLS verification failed (curl exit $LASTEXITCODE)"
                     Get-Content "$log\tls.trace" | Select-Object -Last 40 | Out-File "$log\tls.tail.txt"
-                    & curl.exe -sk "$base/" -o "$log\root.insecure.body" 2> "$log\root.insecure.err"
+                    & curl.exe -sk --ssl-no-revoke "$base/" -o "$log\root.insecure.body" 2> "$log\root.insecure.err"
                   }
 
                   $sc = (& openssl s_client -connect funonchain.site:443 -servername funonchain.site -CAfile $ca -showcerts 2>&1) -join "`n"
@@ -284,7 +284,7 @@ jobs:
                   }
 
                   $codes = 1..16 | ForEach-Object -Parallel {
-                    curl.exe -s -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --max-time 60 'https://funonchain.site/'
+                    curl.exe -s -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://funonchain.site/'
                   }
                   $codes -join ' ' | Out-File "$log\concurrency.txt"
                   $badc = @($codes | Where-Object { $_ -notmatch '^[23]' })
