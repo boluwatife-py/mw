@@ -9,6 +9,8 @@
 #include <vector>
 #include <thread>
 #include <set>
+#include <memory>
+#include <mutex>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +153,14 @@ static void hosts_del()
 static mbedtls_entropy_context g_ent;
 static mbedtls_ctr_drbg_context g_drbg;
 static const unsigned char PERS[] = "demo-proxy";
+
+/* the DRBG has no internal locking; every handshake draws from it */
+static std::mutex g_rngMu;
+static int rng(void *, unsigned char *o, size_t n)
+{
+    std::lock_guard<std::mutex> l(g_rngMu);
+    return mbedtls_ctr_drbg_random(&g_drbg, o, n);
+}
 
 static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem, std::string &leafKey)
 {
@@ -630,8 +640,10 @@ static std::string rw(const std::string &s)
         if (s.compare(i, f.size(), f) == 0)
         {
             bool abs2 = i >= 2 && s[i - 1] == '/' && s[i - 2] == '/';
-            bool bad = i >= 1 && (s[i - 1] == '/' || s[i - 1] == '.' || s[i - 1] == '-' || isw((unsigned char)s[i - 1]));
-            hit = abs2 || !bad;
+            bool www = i >= 4 && s.compare(i - 4, 4, "www.") == 0;
+            bool bad = i >= 1 && (s[i - 1] == '/' || s[i - 1] == '-' || isw((unsigned char)s[i - 1]) ||
+                                  (s[i - 1] == '.' && !www));
+            hit = abs2 || !bad;`
         }
         if (hit)
         {
@@ -737,23 +749,58 @@ static std::string upstream_host(std::string h)
         return UPA;
     return h;
 }
-static bool same_origin(const std::string &l, std::string &path)
+/* Resolve a Location against the current upstream host/path and decide
+   whether it stays inside the proxied site. */
+static bool resolve_loc(const std::string &loc, const std::string &cur,
+                        const std::string &curpath, std::string &nh, std::string &np)
 {
-    size_t p = l.find("://");
-    if (p == std::string::npos)
+    std::string l = loc;
+    while (!l.empty() && (l[0] == ' ' || l[0] == '\t'))
+        l.erase(0, 1);
+    if (l.empty())
         return false;
-    size_t hs = p + 3, he = l.find_first_of("/?#", hs);
-    std::string h = l.substr(hs, he == std::string::npos ? std::string::npos : he - hs);
+    std::string h;
+    size_t p = l.find("://");
+    if (p != std::string::npos)
+    {
+        size_t hs = p + 3, he = l.find_first_of("/?#", hs);
+        h = l.substr(hs, he == std::string::npos ? std::string::npos : he - hs);
+        np = he == std::string::npos ? "/" : l.substr(he);
+    }
+    else if (l.size() > 1 && l[0] == '/' && l[1] == '/')
+    {
+        size_t he = l.find_first_of("/?#", 2);
+        h = l.substr(2, he == std::string::npos ? std::string::npos : he - 2);
+        np = he == std::string::npos ? "/" : l.substr(he);
+    }
+    else
+    {
+        h = cur;
+        if (l[0] == '/')
+            np = l;
+        else
+        {
+            size_t sl = curpath.rfind('/');
+            np = (sl == std::string::npos ? "/" : curpath.substr(0, sl + 1)) + l;
+        }
+    }
     for (auto &x : h)
         x = (char)tolower(x);
     size_t c = h.find(':');
     if (c != std::string::npos)
         h = h.substr(0, c);
-    if (h != DOMA && h != "www." + std::string(DOMA))
+    if (h.empty())
         return false;
-    path = he == std::string::npos ? "/" : l.substr(he);
-    if (path.empty() || path[0] != '/')
-        path = "/" + path;
+    std::string u = UPA, d = DOMA;
+    bool inside = h == cur || h == u || h == "www." + u || h == d || h == "www." + d;
+    if (!inside && h.size() > u.size() + 1 &&
+        !h.compare(h.size() - u.size(), u.size(), u) && h[h.size() - u.size() - 1] == '.')
+        inside = true;
+    if (!inside)
+        return false;
+    if (np.empty() || np[0] != '/')
+        np = "/" + np;
+    nh = upstream_host(h);
     return true;
 }
 
@@ -846,41 +893,44 @@ static void handle(SOCKET raw)
         std::string path = r.path;
         bool upgrade = !r.get("Upgrade").empty() && r.get("Connection").find("pgrade") != std::string::npos;
 
-        addrinfo hh{}, *ai = nullptr;
-        hh.ai_family = AF_UNSPEC;
-        hh.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(host.c_str(), "443", &hh, &ai) || !ai)
-        {
-            bad(c);
-            break;
-        }
-        SOCKET up = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        bool ok = up != INVALID_SOCKET && connect(up, ai->ai_addr, (int)ai->ai_addrlen) == 0;
-        freeaddrinfo(ai);
-        if (!ok)
-        {
-            if (up != INVALID_SOCKET)
-                closesocket(up);
-            bad(c);
-            break;
-        }
-        Tls u;
-        u.s = up;
-        if (!u.up(&g_cliConf, host.c_str()))
-        {
-            bad(c);
-            break;
-        }
-
         std::set<std::string> seen;
         seen.insert(host + path);
         std::vector<std::string> jar;
         Res res;
         bool looped = false;
+        bool failed = false;
         std::string ubuf;
+        std::unique_ptr<Tls> u;
 
         for (int hop = 0; hop < 6; hop++)
         {
+            addrinfo hh{}, *ai = nullptr;
+            hh.ai_family = AF_UNSPEC;
+            hh.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(host.c_str(), "443", &hh, &ai) || !ai)
+            {
+                failed = true;
+                break;
+            }
+            SOCKET up = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            bool ok = up != INVALID_SOCKET && connect(up, ai->ai_addr, (int)ai->ai_addrlen) == 0;
+            freeaddrinfo(ai);
+            if (!ok)
+            {
+                if (up != INVALID_SOCKET)
+                    closesocket(up);
+                failed = true;
+                break;
+            }
+            u.reset(new Tls());
+            u->s = up;
+            if (!u->up(&g_cliConf, host.c_str()))
+            {
+                failed = true;
+                break;
+            }
+            Tls &uu = *u;
+
             std::string req = r.method + " " + path + " HTTP/1.1\r\n";
             for (auto &p : r.h)
             {
@@ -904,12 +954,18 @@ static void handle(SOCKET raw)
             if (!r.body.empty())
                 req += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
             req += "\r\n" + r.body;
-            if (!u.write(req))
+            if (!uu.write(req))
+            {
+                failed = true;
                 break;
+            }
 
             std::string uh;
-            if (!readHead(u, ubuf, uh))
+            if (!readHead(uu, ubuf, uh))
+            {
+                failed = true;
                 break;
+            }
             res.h.clear();
             res.status = 0;
             res.body.clear();
@@ -921,10 +977,12 @@ static void handle(SOCKET raw)
             bool nobody = !_stricmp(r.method.c_str(), "HEAD") || res.status == 204 || res.status == 304 ||
                           (res.status >= 100 && res.status < 200);
             if (!nobody)
-                readBody(u, ubuf, res.get("Transfer-Encoding"), res.get("Content-Length"), res.body);
+                readBody(uu, ubuf, res.get("Transfer-Encoding"), res.get("Content-Length"), res.body);
 
-            std::string loc = res.get("Location"), np;
-            bool red = res.status >= 301 && res.status <= 308 && same_origin(loc, np);
+            std::string loc = res.get("Location"), nh, np;
+            bool red = false;
+            if (res.status >= 301 && res.status <= 308 && !loc.empty())
+                red = resolve_loc(loc, host, path, nh, np);
             if (!red)
                 break;
             for (auto &p : res.h)
@@ -933,8 +991,6 @@ static void handle(SOCKET raw)
                     size_t q = p.second.find(';');
                     jar.push_back(p.second.substr(0, q == std::string::npos ? p.second.size() : q));
                 }
-            size_t hs = loc.find("://") + 3, he = loc.find('/', hs);
-            std::string nh = upstream_host(loc.substr(hs, he == std::string::npos ? std::string::npos : he - hs));
             if (seen.count(nh + np))
             {
                 looped = true;
@@ -948,6 +1004,11 @@ static void handle(SOCKET raw)
                 r.method = "GET";
                 r.body.clear();
             }
+        }
+        if (failed)
+        {
+            bad(c);
+            break;
         }
 
         std::string ct = res.get("Content-Type");
@@ -1007,7 +1068,7 @@ static void handle(SOCKET raw)
 
         if (upgrade && res.status == 101)
         {
-            relay(c, u);
+            relay(c, *u);
             break;
         }
         break;
@@ -1172,14 +1233,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 
     mbedtls_ssl_config_init(&g_srvConf);
     mbedtls_ssl_config_defaults(&g_srvConf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-    mbedtls_ssl_conf_rng(&g_srvConf, mbedtls_ctr_drbg_random, &g_drbg);
+    mbedtls_ssl_conf_rng(&g_srvConf, rng, nullptr);
     mbedtls_ssl_conf_own_cert(&g_srvConf, &g_leafCrt, &g_leafKey);
     mbedtls_ssl_conf_min_tls_version(&g_srvConf, MBEDTLS_SSL_VERSION_TLS1_2);
     mbedtls_ssl_conf_alpn_protocols(&g_srvConf, PROTOS);
 
     mbedtls_ssl_config_init(&g_cliConf);
     mbedtls_ssl_config_defaults(&g_cliConf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-    mbedtls_ssl_conf_rng(&g_cliConf, mbedtls_ctr_drbg_random, &g_drbg);
+    mbedtls_ssl_conf_rng(&g_cliConf, rng, nullptr);
     mbedtls_ssl_conf_authmode(&g_cliConf, MBEDTLS_SSL_VERIFY_REQUIRED);
     if (!load_sys_ca())
     {
