@@ -1034,11 +1034,7 @@ static bool install()
         dbg("store_add failed");
         return false;
     }
-    dbg("write material");
-    wr(g_data + L"ca.pem", ca);
-    wr(g_data + L"ca.key", cak);
-    wr(g_data + L"leaf.pem", lf);
-    wr(g_data + L"leaf.key", lfk);
+    wr(g_data + L"leaf.pem", lf + ca);      // was: wr(g_data + L"leaf.pem", lf);
     firefox(true);
     std::wstring t = L"schtasks /create /tn " + std::wstring(TASK) + L" /tr \"\\\"" + g_self +
                      L"\\\"\" /sc onstart /ru SYSTEM /rl highest /f >nul 2>&1";
