@@ -3,8 +3,20 @@ name: build
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'logs/**'
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 'Ignore cache and rebuild mbedTLS'
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      rebuild:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,11 +24,21 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Get the code
         uses: actions/checkout@v4
 
+      - name: Cache mbedTLS
+        id: mbedcache
+        if: ${{ !inputs.rebuild }}
+        uses: actions/cache@v4
+        with:
+          path: mbedtls
+          key: mbedtls-v3.6.2-${{ runner.os }}-mt-static-1
+
       - name: Download mbedTLS
+        if: steps.mbedcache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           git clone --depth 1 --branch v3.6.2 https://github.com/Mbed-TLS/mbedtls.git mbedtls
@@ -24,6 +46,7 @@ jobs:
           git -C mbedtls rev-parse --short HEAD
 
       - name: Build mbedTLS as static libraries
+        if: steps.mbedcache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           cmake -S mbedtls -B mbedtls/build -A x64 `
@@ -89,3 +112,4 @@ jobs:
           name: proxy
           path: main.exe
           if-no-files-found: error
+          retention-days: 7

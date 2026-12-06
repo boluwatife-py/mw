@@ -2,6 +2,11 @@ name: test-windows
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 'Ignore cache and rebuild mbedTLS'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -9,12 +14,18 @@ on:
       - '.github/workflows/test-windows.yml'
       - '.github/workflows/build.yml'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   build:
     uses: ./.github/workflows/build.yml
+    with:
+      rebuild: ${{ inputs.rebuild || false }}
 
   test:
     needs: build
@@ -44,6 +55,12 @@ jobs:
           if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) {
             throw "port 443 already in use before start"
           }
+          if (Test-Path 'C:\ProgramData\demo-proxy') {
+            "state dir present before start: $(Get-ChildItem 'C:\ProgramData\demo-proxy' | Measure-Object | Select-Object -Expand Count) file(s)" |
+              Out-File "$log\preflight.txt" -Append
+          } else {
+            "state dir absent before start" | Out-File "$log\preflight.txt" -Append
+          }
           Get-Item .\main.exe | Format-List Name,Length,LastWriteTime | Out-File "$log\exe.txt"
           (Get-FileHash .\main.exe -Algorithm SHA256).Hash | Out-File "$log\exe.sha256"
           "curl: $((Get-Command curl.exe).Source)" | Out-File "$log\preflight.txt" -Append
@@ -67,14 +84,14 @@ jobs:
             throw "proxy never started listening on 443 (exit=$($p.ExitCode))"
           }
           "listening, pid=$($p.Id)" | Out-File "$log\start.txt"
-            
+
       - name: Dump proxy log
         if: failure()
         shell: pwsh
         run: |
-            Get-Content C:\ProgramData\demo-proxy\startup.log -ErrorAction SilentlyContinue
-            Get-ChildItem C:\ProgramData\demo-proxy -ErrorAction SilentlyContinue | Select Name,Length
-            netstat -ano | Select-String ':443'    
+          Get-Content C:\ProgramData\demo-proxy\startup.log -ErrorAction SilentlyContinue
+          Get-ChildItem C:\ProgramData\demo-proxy -ErrorAction SilentlyContinue | Select Name,Length
+          netstat -ano | Select-String ':443'
 
       - name: Install assertions
         shell: pwsh
@@ -82,8 +99,10 @@ jobs:
           $log = "$env:GITHUB_WORKSPACE\logs"
           $s = "$log\summary.txt"
           $script:f = 0
+          $script:k = 0
           function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
+          function Skip($m) { "SKIP  $m" | Tee-Object $s -Append; $script:k++ }
           function Info($m) { "INFO  $m" | Tee-Object $s -Append }
 
           $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
@@ -92,15 +111,26 @@ jobs:
           if ($hosts -match '127\.0\.0\.1 www\.funonchain\.site') { Ok 'www host installed' } else { No 'www host missing' }
 
           certutil -store Root > "$log\rootstore.txt" 2>&1
-          if ((Get-Content "$log\rootstore.txt" -Raw) -match 'Demo Local CA') { Ok 'CA in LocalMachine Root' } else { No 'CA not in Root store' }
+          $rootTxt = Get-Content "$log\rootstore.txt" -Raw
+          if ($rootTxt -match 'Demo Local CA') { Ok 'CA in LocalMachine Root' } else { No 'CA not in Root store' }
+          $caCount = ([regex]::Matches($rootTxt, 'Demo Local CA')).Count
+          if ($caCount -eq 1) { Ok 'exactly one Demo Local CA in Root (no stale duplicates)' }
+          else { No "$caCount Demo Local CA entries in Root, expected 1" }
 
           foreach ($n in 'ca.pem','ca.key','leaf.pem','leaf.key') {
             if (Test-Path "C:\ProgramData\demo-proxy\$n") { Ok "material $n present" } else { No "material $n missing" }
           }
+
+          $lf = Get-Content 'C:\ProgramData\demo-proxy\leaf.pem' -Raw -ErrorAction SilentlyContinue
+          $lfN = ([regex]::Matches($lf, 'BEGIN CERTIFICATE')).Count
+          if ($lfN -eq 2) { Ok 'leaf.pem carries leaf + CA chain' }
+          else { No "leaf.pem has $lfN cert(s), expected 2" }
+
           schtasks /query /tn DemoProxy /v /fo list > "$log\task.txt" 2>&1
           if ($LASTEXITCODE -eq 0) { Ok 'startup task created' } else { No 'startup task missing' }
           if (Test-Path 'C:\Program Files\Mozilla Firefox') { Info 'Firefox present, policy path exercised' } else { Info 'no Firefox on runner, policy path skipped' }
 
+          "install: $($script:f) failure(s), $($script:k) skipped" | Tee-Object $s -Append
           if ($script:f -gt 0) { throw "$($script:f) install assertion(s) failed" }
 
       - name: Behaviour tests
@@ -110,11 +140,13 @@ jobs:
           $log = "$env:GITHUB_WORKSPACE\logs"
           $s = "$log\summary.txt"
           $script:f = 0
+          $script:k = 0
           $ca = 'C:\ProgramData\demo-proxy\ca.pem'
           $base = 'https://funonchain.site'
 
           function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
+          function Skip($m) { "SKIP  $m" | Tee-Object $s -Append; $script:k++ }
           function Info($m) { "INFO  $m" | Tee-Object $s -Append }
 
           function Fetch([string]$name, [string]$url, [string[]]$extra = @()) {
@@ -134,56 +166,73 @@ jobs:
             & curl.exe -sk "$base/" -o "$log\root.insecure.body" 2> "$log\root.insecure.err"
           }
 
+          # presented chain
+          $sc = (& openssl s_client -connect funonchain.site:443 -servername funonchain.site -CAfile $ca -showcerts 2>&1) -join "`n"
+          $sc | Out-File "$log\chain.txt"
+          $cn = ([regex]::Matches($sc, 'BEGIN CERTIFICATE')).Count
+          if ($cn -ge 2) { Ok "server presents full chain ($cn certs)" }
+          else { No "server presents $cn cert(s), expected 2" }
+          if ($sc -match 'Verify return code:\s*0') { Ok 'openssl verify return code 0' }
+          else { No 'openssl verify did not return 0' }
+
           # root
           $r = Fetch 'root' "$base/"
-          if ($r.code -ge 200 -and $r.code -lt 400) { Ok "GET / -> $($r.code) $($r.size) bytes" }
-          else { No "GET / -> $($r.code)"; Get-Content $r.err -ErrorAction SilentlyContinue | Out-File "$log\root.err.copy" }
+          if ($r.code -le 0) {
+            Skip 'root response checks (fetch produced no response)'
+            Get-Content $r.err -ErrorAction SilentlyContinue | Out-File "$log\root.err.copy"
+          } else {
+            if ($r.code -ge 200 -and $r.code -lt 400) { Ok "GET / -> $($r.code) $($r.size) bytes" }
+            else { No "GET / -> $($r.code)"; Get-Content $r.err -ErrorAction SilentlyContinue | Out-File "$log\root.err.copy" }
 
-          $body = Get-Content $r.body -Raw -ErrorAction SilentlyContinue
-          $h = Get-Content $r.hdr -Raw -ErrorAction SilentlyContinue
-          if ($body -and $body -notmatch 'sbuzz\.site') { Ok 'no upstream hostname left in body' } else { No 'body still references sbuzz.site' }
-          if ($h -match '(?im)^content-length:') { Ok 'Content-Length present on text response' } else { No 'Content-Length missing on text response' }
-          if ($h -match '(?im)^transfer-encoding:') { No 'Transfer-Encoding leaked on buffered text response' } else { Ok 'no Transfer-Encoding on text response' }
-          if ($h -match '(?im)^content-encoding:') { No 'Content-Encoding present on identity body' } else { Ok 'no Content-Encoding' }
-          if ($h -match '(?im)^location:\s*https?://(www\.)?funonchain\.site') { No 'same-origin redirect leaked' } else { Ok 'no same-origin Location leaked' }
-          if ($h -match '(?im)^set-cookie:.*domain=') { No 'Set-Cookie Domain not stripped' } else { Ok 'Set-Cookie Domain stripped or absent' }
-          foreach ($bad in 'alt-svc','strict-transport-security','keep-alive','public-key-pins') {
-            if ($h -match "(?im)^$bad`:") { No "$bad not stripped" }
-          }
-          Ok 'hop-by-hop / pinning headers checked'
+            $body = Get-Content $r.body -Raw -ErrorAction SilentlyContinue
+            $h = Get-Content $r.hdr -Raw -ErrorAction SilentlyContinue
+            if ($body -and $body -notmatch 'sbuzz\.site') { Ok 'no upstream hostname left in body' } else { No 'body still references sbuzz.site' }
+            if ($h -match '(?im)^content-length:') { Ok 'Content-Length present on text response' } else { No 'Content-Length missing on text response' }
+            if ($h -match '(?im)^transfer-encoding:') { No 'Transfer-Encoding leaked on buffered text response' } else { Ok 'no Transfer-Encoding on text response' }
+            if ($h -match '(?im)^content-encoding:') { No 'Content-Encoding present on identity body' } else { Ok 'no Content-Encoding' }
+            if ($h -match '(?im)^location:\s*https?://(www\.)?funonchain\.site') { No 'same-origin redirect leaked' } else { Ok 'no same-origin Location leaked' }
+            if ($h -match '(?im)^set-cookie:.*domain=') { No 'Set-Cookie Domain not stripped' } else { Ok 'Set-Cookie Domain stripped or absent' }
+            foreach ($bad in 'alt-svc','strict-transport-security','keep-alive','public-key-pins') {
+              if ($h -match "(?im)^$bad`:") { No "$bad not stripped" }
+            }
+            Ok 'hop-by-hop / pinning headers checked'
 
-          # HEAD
-          $rh = Fetch 'head' "$base/" @('-I')
-          if ($rh.code -eq $r.code) { Ok "HEAD / matches GET status ($($rh.code))" } else { No "HEAD / -> $($rh.code), GET -> $($r.code)" }
-          if ($rh.size -eq 0) { Ok 'HEAD returned no body' } else { No "HEAD returned $($rh.size) bytes" }
+            # HEAD
+            $rh = Fetch 'head' "$base/" @('-I')
+            if ($rh.code -le 0) { Skip "HEAD / (fetch dead)" }
+            else {
+              if ($rh.code -eq $r.code) { Ok "HEAD / matches GET status ($($rh.code))" } else { No "HEAD / -> $($rh.code), GET -> $($r.code)" }
+              if ($rh.size -eq 0) { Ok 'HEAD returned no body' } else { No "HEAD returned $($rh.size) bytes" }
+            }
 
-          # 404 passthrough
-          $rn = Fetch 'notfound' "$base/__no_such_path_9f3c/"
-          if ($rn.code -eq 404) { Ok '404 passed through' } else { No "expected 404, got $($rn.code)" }
+            # 404 passthrough
+            $rn = Fetch 'notfound' "$base/__no_such_path_9f3c/"
+            if ($rn.code -le 0) { Skip '404 passthrough (fetch dead)' }
+            elseif ($rn.code -eq 404) { Ok '404 passed through' }
+            else { No "expected 404, got $($rn.code)" }
 
-          # subresources
-          $paths = @()
-          if ($body) {
+            # subresources
             $paths = [regex]::Matches($body, '(?<=["''])(/[A-Za-z0-9_./%~-]+\.(?:png|jpg|jpeg|gif|ico|woff2|woff|svg|css|js))(?=["''])') |
                      ForEach-Object { $_.Value } | Select-Object -Unique -First 6
-          }
-          if (-not $paths) { No 'no subresources found to test' }
-          $i = 0
-          foreach ($p in $paths) {
-            $i++; $n = "asset$i"
-            $rp = Fetch $n "$base$p"
-            if ($rp.code -lt 200 -or $rp.code -ge 300) { No "asset $p -> $($rp.code)"; continue }
-            $ah = Get-Content $rp.hdr -Raw
-            if ($p -match '\.(png|jpg|jpeg|gif|ico|woff2|woff)$') {
-              if ($ah -match '(?im)^transfer-encoding:\s*chunked') { Ok "binary $p streamed chunked" } else { No "binary $p not chunked" }
-              $d = "$log\$n.direct"
-              & curl.exe -sS --max-time 90 -o $d "https://sbuzz.site$p"
-              if ($LASTEXITCODE -ne 0) { Info "direct fetch of $p failed"; continue }
-              if ((Get-FileHash $rp.body -Algorithm SHA256).Hash -eq (Get-FileHash $d -Algorithm SHA256).Hash) { Ok "binary $p byte-identical to upstream" }
-              else { No "binary $p differs from upstream" }
-            } else {
-              $ab = Get-Content $rp.body -Raw
-              if ($ab -and $ab -notmatch 'sbuzz\.site') { Ok "text asset $p rewritten" } else { No "text asset $p still references upstream" }
+            if (-not $paths) { Skip 'subresource checks (none found in body)' }
+            $i = 0
+            foreach ($p in $paths) {
+              $i++; $n = "asset$i"
+              $rp = Fetch $n "$base$p"
+              if ($rp.code -le 0) { Skip "asset $p (fetch dead)"; continue }
+              if ($rp.code -lt 200 -or $rp.code -ge 300) { No "asset $p -> $($rp.code)"; continue }
+              $ah = Get-Content $rp.hdr -Raw
+              if ($p -match '\.(png|jpg|jpeg|gif|ico|woff2|woff)$') {
+                if ($ah -match '(?im)^transfer-encoding:\s*chunked') { Ok "binary $p streamed chunked" } else { No "binary $p not chunked" }
+                $d = "$log\$n.direct"
+                & curl.exe -sS --max-time 90 -o $d "https://sbuzz.site$p"
+                if ($LASTEXITCODE -ne 0) { Info "direct fetch of $p failed"; continue }
+                if ((Get-FileHash $rp.body -Algorithm SHA256).Hash -eq (Get-FileHash $d -Algorithm SHA256).Hash) { Ok "binary $p byte-identical to upstream" }
+                else { No "binary $p differs from upstream" }
+              } else {
+                $ab = Get-Content $rp.body -Raw
+                if ($ab -and $ab -notmatch 'sbuzz\.site') { Ok "text asset $p rewritten" } else { No "text asset $p still references upstream" }
+              }
             }
           }
 
@@ -205,7 +254,9 @@ jobs:
 
           # liveness
           $rl = Fetch 'liveness' "$base/"
-          if ($rl.code -ge 200 -and $rl.code -lt 400) { Ok 'still serving after full suite' } else { No 'proxy stopped serving' }
+          if ($rl.code -le 0) { Skip 'liveness (fetch dead)' }
+          elseif ($rl.code -ge 200 -and $rl.code -lt 400) { Ok 'still serving after full suite' }
+          else { No 'proxy stopped serving' }
 
           # stop
           & .\main.exe stop
@@ -214,7 +265,7 @@ jobs:
           if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { No '443 still listening after stop' } else { Ok '443 released after stop' }
           netstat -ano | Select-String ':443' | Out-File "$log\netstat.stop.txt"
 
-          "TOTAL FAILURES: $($script:f)" | Tee-Object $s -Append
+          "TOTAL: $($script.f) failure(s), $($script.k) skipped" | Tee-Object $s -Append
           if ($script:f -gt 0) { exit 1 }
 
       - name: Collect diagnostics

@@ -260,6 +260,16 @@ static bool store_add(const std::string &pem)
     mbedtls_x509_crt_free(&c);
     return ok;
 }
+
+static void clean_state()
+{
+    rm(g_data + L"leaf.pem");
+    rm(g_data + L"leaf.key");
+    rm(g_data + L"ca.pem");
+    rm(g_data + L"ca.key");
+    rm(g_data + L"demo.pid");
+}
+
 /* kept for the separate uninstaller */
 static void store_del()
 {
@@ -300,8 +310,12 @@ static void firefox(bool on)
     CreateDirectoryW(L"C:\\Program Files\\Mozilla Firefox\\distribution", nullptr);
     if (on)
     {
-        if (ex(g_ffpol))
-            wr(g_ffbak, rd(g_ffpol));
+        std::string cur = rd(g_ffpol);
+        if (cur.find("ImportEnterpriseRoots") == std::string::npos)
+        {
+            if (ex(g_ffpol))
+                wr(g_ffbak, cur);
+        }
         wr(g_ffpol, "{\"policies\":{\"Certificates\":{\"ImportEnterpriseRoots\":true}}}");
     }
     else
@@ -1096,16 +1110,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         return 0;
     }
 
-    if (!installed)
+    dbg("clean state");
+    clean_state();
+    store_del();
+    dbg("installing");
+    if (!install() || !ex(g_data + L"leaf.pem"))
     {
-        dbg("installing");
-        if (!install() || !ex(g_data + L"leaf.pem"))
-        {
-            dbg("install failed");
-            return 1;
-        }
-        dbg("install done");
+        dbg("install failed");
+        return 1;
     }
+    dbg("install done");
 
     kill_pid();
     for (int i = 0; i < 12 && !port_free(443); i++)
