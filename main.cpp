@@ -34,24 +34,23 @@ static const wchar_t *TASK = L"DemoProxy";
 
 static std::wstring g_data, g_hosts, g_pidf, g_ffpol, g_ffbak, g_self;
 
+static mbedtls_x509_crt g_caBundle;
+
 static void dbg(const char *msg)
 {
     FILE *f = nullptr;
-    if (!_wfopen_s(&f, (g_data + L"startup.log").c_str(), L"ab"))
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    if (_wfopen_s(&f, (g_data + L"startup.log").c_str(), L"ab") == 0 && f)
     {
-        SYSTEMTIME t;
-        GetLocalTime(&t);
         fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d  %s\n",
                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
         fclose(f);
     }
     OutputDebugStringA(msg);
-    OutputDebugStringA("\n");
 }
 
 static std::string rd(const std::wstring &p)
-
-    static std::string rd(const std::wstring &p)
 {
     std::string o;
     FILE *f = nullptr;
@@ -338,7 +337,7 @@ static bool proc_running(const wchar_t *name)
 
 /* ---------- tls ---------- */
 static mbedtls_ssl_config g_srvConf, g_cliConf;
-static mbedtls_x509_crt g_leafCrt, g_caBundle;
+static mbedtls_x509_crt g_leafCrt;
 static mbedtls_pk_context g_leafKey;
 static const char *PROTOS[] = {"http/1.1", nullptr};
 
