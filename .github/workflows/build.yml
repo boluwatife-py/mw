@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths-ignore:
       - "**.md"
       - "logs/**"
@@ -17,6 +18,11 @@ on:
       rebuild:
         type: boolean
         default: false
+    secrets:
+      SIGN_PFX_B64:
+        required: false
+      SIGN_PFX_PASS:
+        required: false
 
 permissions:
   contents: read
@@ -171,15 +177,40 @@ jobs:
           if ((Get-Item $exe -Stream *).Stream -contains 'Zone.Identifier') { throw "MOTW survived unblock" }
           Write-Host "unblock OK"
 
+      - name: Detect signing availability
+        id: signing
+        shell: pwsh
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)
+          $hasPass = -not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_PASS)
+          $isTag = $env:IS_TAG -eq 'true'
+          if ($isTag -and -not $hasPfx) { throw "tag build but SIGN_PFX_B64 is empty" }
+          if ($hasPfx -and -not $hasPass) { throw "SIGN_PFX_B64 set but SIGN_PFX_PASS is empty" }
+          $enabled = $hasPfx -and $hasPass
+          if ($enabled) {
+            Write-Host "signing enabled"
+          } else {
+            Write-Host "signing skipped: no signing secret configured"
+          }
+          "enabled=$($enabled.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
       - name: Sign
-        if: ${{ env.SIGN_PFX_B64 != '' || startsWith(github.ref, 'refs/tags/') }}
+        if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
         run: |
-          if (-not $env:SIGN_PFX_B64) { throw "tag build but SIGN_PFX_B64 is empty" }
+          $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) { throw "signtool.exe not found" }
+
           $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
           try {
-            & signtool sign /f $pfx /p "$env:SIGN_PFX_PASS" /fd SHA256 `
+            & $signtool sign /f $pfx /p "$env:SIGN_PFX_PASS" /fd SHA256 `
               /tr http://timestamp.digicert.com /td SHA256 .\SystemLauncher.exe
             if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
           } finally {
@@ -187,7 +218,7 @@ jobs:
           }
 
       - name: Verify signature
-        if: ${{ env:SIGN_PFX_B64 != '' || startsWith(github.ref, 'refs/tags/') }}
+        if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
         run: |
           if (-not (Test-Path .\codesign.cer)) { throw "codesign.cer missing from repo root" }
@@ -202,4 +233,20 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          if (-not $env:SIGN_PFX_B64) { Write-Host "::warning::packaging U
+          if ('${{ steps.signing.outputs.enabled }}' -ne 'true') {
+            Write-Host "::warning::packaging unsigned build"
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'pkg'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item .\SystemLauncher.exe $stage
+          if (Test-Path .\codesign.cer) { Copy-Item .\codesign.cer $stage }
+          Compress-Archive -Path "$stage\*" -DestinationPath .\SystemLauncher.zip -Force
+          if (-not (Test-Path .\SystemLauncher.zip)) { throw "zip not produced" }
+          Write-Host "packaged $((Get-Item .\SystemLauncher.zip).Length) bytes"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SystemLauncher-${{ github.sha }}
+          path: SystemLauncher.zip
+          if-no-files-found: error
