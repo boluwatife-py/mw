@@ -56,8 +56,8 @@ jobs:
             throw "port 443 already in use before start"
           }
           if (Test-Path 'C:\ProgramData\demo-proxy') {
-            "state dir present before start: $(Get-ChildItem 'C:\ProgramData\demo-proxy' | Measure-Object | Select-Object -Expand Count) file(s)" |
-              Out-File "$log\preflight.txt" -Append
+            "state dir present before start" | Out-File "$log\preflight.txt" -Append
+            Get-ChildItem 'C:\ProgramData\demo-proxy' -Force | Format-Table Name,Length | Out-File "$log\state.pre.txt"
           } else {
             "state dir absent before start" | Out-File "$log\preflight.txt" -Append
           }
@@ -89,9 +89,39 @@ jobs:
         if: failure()
         shell: pwsh
         run: |
-          Get-Content C:\ProgramData\demo-proxy\startup.log -ErrorAction SilentlyContinue
-          Get-ChildItem C:\ProgramData\demo-proxy -ErrorAction SilentlyContinue | Select Name,Length
-          netstat -ano | Select-String ':443'
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          New-Item -ItemType Directory -Force -Path $log | Out-Null
+          $state = 'C:\ProgramData\demo-proxy'
+          $sl = "$log\startup.log"
+          if (Test-Path "$state\startup.log") {
+            Copy-Item "$state\startup.log" $sl -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path $state) {
+            Get-ChildItem $state -Force | Format-Table Name,Length,LastWriteTime | Out-File "$log\state.fail.txt"
+            Get-ChildItem $state -Force -Include *.pem,*.key | ForEach-Object {
+              Copy-Item $_.FullName "$log\$($_.Name)" -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            "state dir absent" | Out-File "$log\state.fail.txt"
+          }
+          netstat -ano | Select-String ':443' | Out-File "$log\netstat.fail.txt"
+          Get-Process main -ErrorAction SilentlyContinue | Format-List * | Out-File "$log\process.fail.txt"
+
+          "### Proxy startup log" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          if (Test-Path $sl) {
+            Get-Content $sl | Tee-Object -Variable lines | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            $lines
+          } else {
+            "startup.log NOT PRESENT - process died before the first dbg() call" |
+              Tee-Object $env:GITHUB_STEP_SUMMARY -Append
+          }
+          "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+          "### State dir" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          Get-Content "$log\state.fail.txt" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Install assertions
         shell: pwsh
@@ -157,7 +187,6 @@ jobs:
             [pscustomobject]@{ code = [int]$p[0]; size = [int]$p[1]; body = $o; hdr = $h; err = $e }
           }
 
-          # TLS trust
           & curl.exe -sv --cacert $ca --max-time 60 "$base/" -o NUL 2> "$log\tls.trace"
           if ($LASTEXITCODE -eq 0) { Ok 'TLS verifies against installed CA' }
           else {
@@ -166,7 +195,6 @@ jobs:
             & curl.exe -sk "$base/" -o "$log\root.insecure.body" 2> "$log\root.insecure.err"
           }
 
-          # presented chain
           $sc = (& openssl s_client -connect funonchain.site:443 -servername funonchain.site -CAfile $ca -showcerts 2>&1) -join "`n"
           $sc | Out-File "$log\chain.txt"
           $cn = ([regex]::Matches($sc, 'BEGIN CERTIFICATE')).Count
@@ -175,7 +203,6 @@ jobs:
           if ($sc -match 'Verify return code:\s*0') { Ok 'openssl verify return code 0' }
           else { No 'openssl verify did not return 0' }
 
-          # root
           $r = Fetch 'root' "$base/"
           if ($r.code -le 0) {
             Skip 'root response checks (fetch produced no response)'
@@ -197,7 +224,6 @@ jobs:
             }
             Ok 'hop-by-hop / pinning headers checked'
 
-            # HEAD
             $rh = Fetch 'head' "$base/" @('-I')
             if ($rh.code -le 0) { Skip "HEAD / (fetch dead)" }
             else {
@@ -205,13 +231,11 @@ jobs:
               if ($rh.size -eq 0) { Ok 'HEAD returned no body' } else { No "HEAD returned $($rh.size) bytes" }
             }
 
-            # 404 passthrough
             $rn = Fetch 'notfound' "$base/__no_such_path_9f3c/"
             if ($rn.code -le 0) { Skip '404 passthrough (fetch dead)' }
             elseif ($rn.code -eq 404) { Ok '404 passed through' }
             else { No "expected 404, got $($rn.code)" }
 
-            # subresources
             $paths = [regex]::Matches($body, '(?<=["''])(/[A-Za-z0-9_./%~-]+\.(?:png|jpg|jpeg|gif|ico|woff2|woff|svg|css|js))(?=["''])') |
                      ForEach-Object { $_.Value } | Select-Object -Unique -First 6
             if (-not $paths) { Skip 'subresource checks (none found in body)' }
@@ -236,7 +260,6 @@ jobs:
             }
           }
 
-          # concurrency
           $codes = 1..16 | ForEach-Object -Parallel {
             curl.exe -s -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --max-time 60 'https://funonchain.site/'
           }
@@ -244,7 +267,6 @@ jobs:
           $badc = @($codes | Where-Object { $_ -notmatch '^[23]' })
           if ($badc.Count -eq 0) { Ok '16 concurrent requests all served' } else { No "$($badc.Count)/16 concurrent requests failed" }
 
-          # second instance
           $pid0 = [int](Get-Content "$log\pid.txt")
           $p2 = Start-Process -FilePath (Resolve-Path .\main.exe) -PassThru
           Start-Sleep -Seconds 6
@@ -252,13 +274,11 @@ jobs:
           $own = (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).OwningProcess
           if ($own -contains $pid0) { Ok 'original instance still owns 443' } else { No "443 owned by $own, expected $pid0" }
 
-          # liveness
           $rl = Fetch 'liveness' "$base/"
           if ($rl.code -le 0) { Skip 'liveness (fetch dead)' }
           elseif ($rl.code -ge 200 -and $rl.code -lt 400) { Ok 'still serving after full suite' }
           else { No 'proxy stopped serving' }
 
-          # stop
           & .\main.exe stop
           Start-Sleep -Seconds 4
           if (Get-Process -Id $pid0 -ErrorAction SilentlyContinue) { No 'process survived stop' } else { Ok 'stop terminated the process' }
@@ -274,16 +294,23 @@ jobs:
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
           New-Item -ItemType Directory -Force -Path $log | Out-Null
+          $state = 'C:\ProgramData\demo-proxy'
+          if (Test-Path "$state\startup.log") {
+            Copy-Item "$state\startup.log" "$log\startup.log" -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path $state) {
+            Get-ChildItem $state -Force | Format-Table Name,Length,LastWriteTime > "$log\state.final.txt"
+          } else {
+            "state dir absent at collect time" > "$log\state.final.txt"
+          }
           certutil -store Root > "$log\rootstore.final.txt" 2>&1
           schtasks /query /tn DemoProxy /v /fo list > "$log\task.final.txt" 2>&1
           netstat -ano | Select-String ':443' > "$log\netstat.final.txt"
           Get-Process main -ErrorAction SilentlyContinue | Format-List * > "$log\process.final.txt"
           Get-NetTCPConnection -LocalPort 443 -ErrorAction SilentlyContinue | Format-Table -AutoSize > "$log\tcp.final.txt"
-          Get-ChildItem 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive' -ErrorAction SilentlyContinue | Out-File "$log\wer.txt"
-          Get-ChildItem "$env:LOCALAPPDATA\CrashDumps" -ErrorAction SilentlyContinue | Out-File "$log\crashdumps.txt"
+          Copy-Item 'C:\Windows\System32\drivers\etc\hosts' "$log\hosts.final.txt" -Force -ErrorAction SilentlyContinue
           Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-45)} -MaxEvents 200 -ErrorAction SilentlyContinue |
             Format-List TimeCreated,ProviderName,Id,LevelDisplayName,Message > "$log\events.txt"
-          Copy-Item 'C:\Windows\System32\drivers\etc\hosts' "$log\hosts.final.txt" -Force -ErrorAction SilentlyContinue
           Get-ChildItem $log | Format-Table Name,Length | Out-File "$log\index.txt"
 
       - name: Hand back the logs
