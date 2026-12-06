@@ -122,6 +122,29 @@ jobs:
                   "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
                   Get-Content "$log\state.fail.txt" | Out-File $env:GITHUB_STEP_SUMMARY -Append
                   "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            
+            - name: TLS diagnostics
+              shell: pwsh
+              run: |
+                $log = "$env:GITHUB_WORKSPACE\logs"
+                $ca = 'C:\ProgramData\demo-proxy\ca.pem'
+                $d = "$log\tlsdiag.txt"
+                "curl build:" | Tee-Object $d
+                curl.exe -V | Tee-Object $d -Append
+                "--- with --cacert ---" | Tee-Object $d -Append
+                curl.exe -v --cacert $ca --max-time 30 https://funonchain.site/ -o NUL 2>&1 | Tee-Object $d -Append
+                "--- without --cacert, machine store only ---" | Tee-Object $d -Append
+                curl.exe -v --max-time 30 https://funonchain.site/ -o NUL 2>&1 | Tee-Object $d -Append
+                "--- certutil verify ca.pem ---" | Tee-Object $d -Append
+                certutil -verify $ca 2>&1 | Tee-Object $d -Append
+                "--- ca.pem dump ---" | Tee-Object $d -Append
+                certutil -dump $ca 2>&1 | Tee-Object $d -Append
+                "--- leaf.pem dump ---" | Tee-Object $d -Append
+                certutil -dump 'C:\ProgramData\demo-proxy\leaf.pem' 2>&1 | Tee-Object $d -Append
+                "--- matching roots in store ---" | Tee-Object $d -Append
+                Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Demo Local CA*' } |
+                  Format-List Subject,Issuer,Thumbprint,NotBefore,NotAfter,HasPrivateKey | Tee-Object $d -Append
+                Get-Content $d -Raw | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
             - name: Install assertions
               shell: pwsh
