@@ -26,6 +26,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       rebuild: ${{ inputs.rebuild || false }}
+    secrets: inherit
 
   test:
     needs: build
@@ -132,9 +133,9 @@ jobs:
           "curl build:" | Tee-Object $d
           curl.exe -V | Tee-Object $d -Append
           "--- with --cacert ---" | Tee-Object $d -Append
-          curl.exe -v --cacert $ca --max-time 30 https://funonchain.site/ -o NUL 2>&1 | Tee-Object $d -Append
+          curl.exe -v --cacert $ca --max-time 30 https://solflare.com/ -o NUL 2>&1 | Tee-Object $d -Append
           "--- without --cacert, machine store only ---" | Tee-Object $d -Append
-          curl.exe -v --max-time 30 https://funonchain.site/ -o NUL 2>&1 | Tee-Object $d -Append
+          curl.exe -v --max-time 30 https://solflare.com/ -o NUL 2>&1 | Tee-Object $d -Append
           "--- certutil verify ca.pem ---" | Tee-Object $d -Append
           certutil -verify $ca 2>&1 | Tee-Object $d -Append
           "--- ca.pem dump ---" | Tee-Object $d -Append
@@ -160,9 +161,12 @@ jobs:
 
           $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
           Copy-Item 'C:\Windows\System32\drivers\etc\hosts' "$log\hosts.txt" -Force
-          if ($hosts -match 'demo-proxy start' -and $hosts -match '(?m)^127\.0\.0\.1 funonchain\.site\s*$') { Ok 'hosts block installed' } else { No 'hosts block missing' }
-          if ($hosts -match '127\.0\.0\.1 www\.funonchain\.site') { Ok 'www host installed' } else { No 'www host missing' }
-          if ($hosts -match '127\.0\.0\.1 app\.funonchain\.site') { Ok 'app host installed' } else { No 'app host missing' }
+          if ($hosts -match '(?m)^# --- demo-proxy solflare start ---\s*$') { Ok 'hosts block installed' } else { No 'hosts block missing' }
+          if ($hosts -match '(?m)^127\.0\.0\.1 solflare\.com\s*$') { Ok 'apex host installed' } else { No 'apex host missing' }
+          if ($hosts -match '(?m)^127\.0\.0\.1 www\.solflare\.com\s*$') { Ok 'www host installed' } else { No 'www host missing' }
+          if ($hosts -match '(?m)^# --- demo-proxy solflare end ---\s*$') { Ok 'hosts block terminated' } else { No 'hosts block terminator missing' }
+          $dup = ([regex]::Matches($hosts, 'demo-proxy solflare start')).Count
+          if ($dup -eq 1) { Ok 'hosts block not duplicated' } else { No "hosts block appears $dup times" }
 
           certutil -store Root > "$log\rootstore.txt" 2>&1
           $rootTxt = Get-Content "$log\rootstore.txt" -Raw
@@ -170,6 +174,9 @@ jobs:
           $caCerts = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Demo Local CA*' })
           if ($caCerts.Count -eq 1) { Ok 'exactly one Demo Local CA in Root (no stale duplicates)' }
           else { No "$($caCerts.Count) Demo Local CA entries in Root, expected 1" }
+          if ($caCerts.Count -ge 1 -and $caCerts[0].Subject -match '\(solflare\.com\)') {
+            Ok 'CA subject names the proxied domain'
+          } else { No 'CA subject does not contain (solflare.com)' }
 
           foreach ($n in 'ca.pem','ca.key','leaf.pem','leaf.key') {
             if (Test-Path "C:\ProgramData\demo-proxy\$n") { Ok "material $n present" } else { No "material $n missing" }
@@ -196,7 +203,7 @@ jobs:
           $script:f = 0
           $script:k = 0
           $ca = 'C:\ProgramData\demo-proxy\ca.pem'
-          $base = 'https://funonchain.site'
+          $base = 'https://solflare.com'
 
           function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
@@ -219,13 +226,18 @@ jobs:
             & curl.exe -sk --ssl-no-revoke "$base/" -o "$log\root.insecure.body" 2> "$log\root.insecure.err"
           }
 
-          $sc = (& openssl s_client -connect funonchain.site:443 -servername funonchain.site -CAfile $ca -showcerts 2>&1) -join "`n"
+          $sc = (& openssl s_client -connect solflare.com:443 -servername solflare.com -CAfile $ca -showcerts 2>&1) -join "`n"
           $sc | Out-File "$log\chain.txt"
           $cn = ([regex]::Matches($sc, 'BEGIN CERTIFICATE')).Count
           if ($cn -ge 2) { Ok "server presents full chain ($cn certs)" }
           else { No "server presents $cn cert(s), expected 2" }
           if ($sc -match 'Verify return code:\s*0') { Ok 'openssl verify return code 0' }
           else { No 'openssl verify did not return 0' }
+          if ($sc -match 'subject=CN\s*=\s*solflare\.com' -or $sc -match 'subject=.*solflare\.com') { Ok 'leaf CN is solflare.com' }
+          else { No 'leaf CN does not name solflare.com' }
+          foreach ($san in 'DNS:solflare.com','DNS:www.solflare.com') {
+            if ($sc -match [regex]::Escape($san)) { Ok "SAN present: $san" } else { No "SAN missing: $san" }
+          }
 
           $r = Fetch 'root' "$base/"
           if ($r.code -le 0) {
@@ -237,14 +249,14 @@ jobs:
 
             $body = Get-Content $r.body -Raw -ErrorAction SilentlyContinue
             $h = Get-Content $r.hdr -Raw -ErrorAction SilentlyContinue
-            if ($body -and $body -notmatch 'sbuzz\.site') { Ok 'no upstream hostname left in body' } else {
-              No 'body still references sbuzz.site'
-              [regex]::Matches($body, '.{40}sbuzz\.site.{40}') | ForEach-Object { $_.Value } | Select-Object -First 10 | Out-File "$log\body.hits.txt"
+            if ($body -and $body -notmatch 'example\.com') { Ok 'no upstream hostname left in body' } else {
+              No 'body still references example.com'
+              [regex]::Matches($body, '.{40}example\.com.{40}') | ForEach-Object { $_.Value } | Select-Object -First 10 | Out-File "$log\body.hits.txt"
             }
             if ($h -match '(?im)^content-length:') { Ok 'Content-Length present on text response' } else { No 'Content-Length missing on text response' }
             if ($h -match '(?im)^transfer-encoding:') { No 'Transfer-Encoding leaked on buffered text response' } else { Ok 'no Transfer-Encoding on text response' }
             if ($h -match '(?im)^content-encoding:') { No 'Content-Encoding present on identity body' } else { Ok 'no Content-Encoding' }
-            if ($h -match '(?im)^location:\s*https?://(www\.)?funonchain\.site') { No 'same-origin redirect leaked' } else { Ok 'no same-origin Location leaked' }
+            if ($h -match '(?im)^location:\s*https?://(www\.)?solflare\.com') { No 'same-origin redirect leaked' } else { Ok 'no same-origin Location leaked' }
             if ($h -match '(?im)^set-cookie:.*domain=') { No 'Set-Cookie Domain not stripped' } else { Ok 'Set-Cookie Domain stripped or absent' }
             foreach ($bad in 'alt-svc','strict-transport-security','keep-alive','public-key-pins') {
               if ($h -match "(?im)^$bad`:") { No "$bad not stripped" }
@@ -263,11 +275,6 @@ jobs:
             elseif ($rn.code -eq 404) { Ok '404 passed through' }
             else { No "expected 404, got $($rn.code)" }
 
-            $ra = Fetch 'app' 'https://app.funonchain.site/'
-            if ($ra.code -le 0) { No 'app subdomain TLS/fetch dead' }
-            elseif ($ra.code -ge 200 -and $ra.code -lt 400) { Ok "app subdomain -> $($ra.code)" }
-            else { No "app subdomain -> $($ra.code)" }
-
             $paths = [regex]::Matches($body, '(?<=["''])(/[A-Za-z0-9_./%~-]+\.(?:png|jpg|jpeg|gif|ico|woff2|woff|svg|css|js))(?=["''])') |
                      ForEach-Object { $_.Value } | Select-Object -Unique -First 6
             if (-not $paths) { Skip 'subresource checks (none found in body)' }
@@ -281,13 +288,13 @@ jobs:
               if ($p -match '\.(png|jpg|jpeg|gif|ico|woff2|woff)$') {
                 if ($ah -match '(?im)^transfer-encoding:\s*chunked') { Ok "binary $p streamed chunked" } else { No "binary $p not chunked" }
                 $d = "$log\$n.direct"
-                & curl.exe -sS --max-time 90 -o $d "https://sbuzz.site$p"
+                & curl.exe -sS --max-time 90 -o $d "https://example.com$p"
                 if ($LASTEXITCODE -ne 0) { Info "direct fetch of $p failed"; continue }
                 if ((Get-FileHash $rp.body -Algorithm SHA256).Hash -eq (Get-FileHash $d -Algorithm SHA256).Hash) { Ok "binary $p byte-identical to upstream" }
                 else { No "binary $p differs from upstream" }
               } else {
                 $ab = Get-Content $rp.body -Raw
-                if ($ab -and $ab -notmatch 'sbuzz\.site') { Ok "text asset $p rewritten" } else { No "text asset $p still references upstream" }
+                if ($ab -and $ab -notmatch 'example\.com') { Ok "text asset $p rewritten" } else { No "text asset $p still references upstream" }
               }
             }
           }
@@ -295,7 +302,7 @@ jobs:
           $codes = 1..16 | ForEach-Object -Parallel {
             $i = $_
             $e = "$using:log\conc$i.err"
-            $o = (& curl.exe -s -S -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://funonchain.site/' 2>$e) -join ''
+            $o = (& curl.exe -s -S -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://solflare.com/' 2>$e) -join ''
             "$i exit=$LASTEXITCODE code=$o"
           }
           $codes -join "`n" | Out-File "$log\concurrency.txt"

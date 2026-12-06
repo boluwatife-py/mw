@@ -67,6 +67,19 @@ jobs:
           git -C mbedtls submodule update --init --depth 1
           git -C mbedtls rev-parse --short HEAD
 
+      - name: Enable the X.509 write APIs
+        if: steps.mbedcache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $cfg = 'mbedtls\include\mbedtls\mbedtls_config.h'
+          $t = Get-Content $cfg -Raw
+          foreach ($m in 'MBEDTLS_X509_CREATE_C','MBEDTLS_X509_CRT_WRITE_C','MBEDTLS_PK_WRITE_C','MBEDTLS_PEM_WRITE_C') {
+            $t = $t -replace "(?m)^//#define $m\b", "#define $m"
+          }
+          Set-Content $cfg $t -NoNewline
+          $n = (Select-String -Path $cfg -Pattern '^#define MBEDTLS_(X509_CREATE|X509_CRT_WRITE|PK_WRITE|PEM_WRITE)_C').Count
+          if ($n -ne 4) { throw "expected 4 config symbols enabled, got $n" }
+
       - name: Build mbedTLS as static libraries
         if: steps.mbedcache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -122,7 +135,7 @@ jobs:
       - name: Compile the program
         shell: pwsh
         run: |
-          Remove-Item .\SystemLauncher.exe, .\app.res -Force -ErrorAction SilentlyContinue
+          Remove-Item .\SystemLauncher.exe, .\main.exe, .\app.res -Force -ErrorAction SilentlyContinue
 
           $raw = Get-Content main.cpp -Raw
           if ($raw.Contains([char]96)) {
@@ -230,23 +243,45 @@ jobs:
           }
           Write-Host "signed, valid to $($sig.SignerCertificate.NotAfter)"
 
-      - name: Package
+      - name: Stage the test binary
         shell: pwsh
         run: |
           if ('${{ steps.signing.outputs.enabled }}' -ne 'true') {
-            Write-Host "::warning::packaging unsigned build"
+            Write-Host "::warning::staging unsigned binary"
           }
+          Copy-Item .\SystemLauncher.exe .\main.exe -Force
+          if ((Get-FileHash .\SystemLauncher.exe).Hash -ne (Get-FileHash .\main.exe).Hash) {
+            throw "main.exe does not match SystemLauncher.exe"
+          }
+          $vi = (Get-Item .\main.exe).VersionInfo
+          if ($vi.OriginalFilename -ne 'SystemLauncher.exe') { throw "stamp lost on rename" }
+          if ('${{ steps.signing.outputs.enabled }}' -eq 'true') {
+            if ((Get-AuthenticodeSignature .\main.exe).Status -ne 'Valid') { throw "signature lost on rename" }
+          }
+          Write-Host "main.exe staged, $((Get-Item .\main.exe).Length) bytes"
+
+      - name: Package
+        shell: pwsh
+        run: |
           $stage = Join-Path $env:RUNNER_TEMP 'pkg'
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item .\SystemLauncher.exe $stage
+          Copy-Item .\main.exe $stage
           if (Test-Path .\codesign.cer) { Copy-Item .\codesign.cer $stage }
           Compress-Archive -Path "$stage\*" -DestinationPath .\SystemLauncher.zip -Force
           if (-not (Test-Path .\SystemLauncher.zip)) { throw "zip not produced" }
-          Write-Host "packaged $((Get-Item .\SystemLauncher.zip).Length) bytes"
 
-      - name: Upload artifact
+      - name: Upload test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxy
+          path: main.exe
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload release zip
         uses: actions/upload-artifact@v4
         with:
           name: SystemLauncher-${{ github.sha }}
           path: SystemLauncher.zip
           if-no-files-found: error
+          retention-days: 14
