@@ -7,56 +7,34 @@ on:
     paths:
       - 'main.cpp'
       - '.github/workflows/test-windows.yml'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
 
 jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
   test:
+    needs: build
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
       - name: Get the code
         uses: actions/checkout@v4
 
-      - name: Download mbedTLS
-        shell: pwsh
-        run: |
-          git clone --depth 1 --branch v3.6.2 https://github.com/Mbed-TLS/mbedtls.git mbedtls
-          git -C mbedtls submodule update --init --depth 1
-
-      - name: Build mbedTLS as static libraries
-        shell: pwsh
-        run: |
-          cmake -S mbedtls -B mbedtls/build -A x64 `
-            -DENABLE_PROGRAMS=OFF `
-            -DENABLE_TESTING=OFF `
-            -DMBEDTLS_FATAL_WARNINGS=OFF `
-            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF `
-            -DUSE_STATIC_MBEDTLS_LIBRARY=ON `
-            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-          cmake --build mbedtls/build --config Release --parallel --target mbedtls mbedx509 mbedcrypto
-
-      - name: Get the compiler ready
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Get the exe
+        uses: actions/download-artifact@v4
         with:
-          arch: x64
-
-      - name: Compile the program
-        shell: pwsh
-        run: |
-          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /I mbedtls/include `
-             main.cpp /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
-             /LIBPATH:mbedtls/build/library/Release mbedtls.lib mbedx509.lib mbedcrypto.lib `
-             bcrypt.lib
-          if (-not (Test-Path main.exe)) { throw "no main.exe produced" }
+          name: proxy
 
       - name: Preflight
         shell: pwsh
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
           New-Item -ItemType Directory -Force -Path $log | Out-Null
+          if (-not (Test-Path .\main.exe)) { throw "main.exe was not downloaded" }
           $id = [Security.Principal.WindowsIdentity]::GetCurrent()
           $pr = New-Object Security.Principal.WindowsPrincipal $id
           "elevated: $($pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))" | Tee-Object "$log\preflight.txt"
@@ -95,8 +73,8 @@ jobs:
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
           $s = "$log\summary.txt"
-          $f = 0
-          function Ok($m) { "PASS  $m" | Tee-Object $s -Append; }
+          $script:f = 0
+          function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
           function Info($m) { "INFO  $m" | Tee-Object $s -Append }
 
