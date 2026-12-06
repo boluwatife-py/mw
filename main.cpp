@@ -127,7 +127,8 @@ static void hosts_add()
         return;
     if (!t.empty() && t.back() != '\n')
         t += "\r\n";
-    t += std::string(M1) + "\r\n127.0.0.1 " + DOMA + "\r\n127.0.0.1 www." + DOMA + "\r\n" + M2 + "\r\n";
+    t += std::string(M1) + "\r\n127.0.0.1 " + DOMA + "\r\n127.0.0.1 www." + DOMA +
+         "\r\n127.0.0.1 app." + DOMA + "\r\n" + M2 + "\r\n";
     wr(g_hosts, t);
 }
 /* kept for the separate uninstaller */
@@ -166,7 +167,7 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
 {
     mbedtls_pk_context cak, lk;
     mbedtls_x509write_cert crt;
-    mbedtls_x509_san_list san1{}, san2{};
+    mbedtls_x509_san_list san1{}, san2{}, san3{};
     mbedtls_pk_init(&cak);
     mbedtls_pk_init(&lk);
     mbedtls_x509write_crt_init(&crt);
@@ -224,7 +225,11 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     san2.node.type = MBEDTLS_X509_SAN_DNS_NAME;
     san2.node.san.unstructured_name.p = (unsigned char *)"www.funonchain.site";
     san2.node.san.unstructured_name.len = strlen("www.funonchain.site");
-    san2.next = nullptr;
+    san2.next = &san3;
+    san3.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+    san3.node.san.unstructured_name.p = (unsigned char *)"app.funonchain.site";
+    san3.node.san.unstructured_name.len = strlen("app.funonchain.site");
+    san3.next = nullptr;
     if (mbedtls_x509write_crt_set_subject_alternative_name(&crt, &san1) != 0)
         goto out;
 
@@ -395,6 +400,8 @@ static int bio_recv(void *c, unsigned char *b, size_t n)
     return (WSAGetLastError() == WSAEWOULDBLOCK) ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
 }
 
+static std::mutex g_hsMu;
+
 struct Tls
 {
     mbedtls_ssl_context ssl;
@@ -408,15 +415,27 @@ struct Tls
     }
     bool up(mbedtls_ssl_config *c, const char *host = nullptr)
     {
+        std::lock_guard<std::mutex> hs(g_hsMu);
         if (mbedtls_ssl_setup(&ssl, c))
+        {
+            dbg("ssl_setup failed");
             return false;
-        if (host)
-            mbedtls_ssl_set_hostname(&ssl, host);
+        }
+        if (host && mbedtls_ssl_set_hostname(&ssl, host))
+        {
+            dbg("set_hostname failed");
+            return false;
+        }
         mbedtls_ssl_set_bio(&ssl, (void *)(uintptr_t)s, bio_send, bio_recv, nullptr);
         int r;
         while ((r = mbedtls_ssl_handshake(&ssl)) != 0)
             if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE)
+            {
+                char m[64];
+                snprintf(m, sizeof m, "handshake err -0x%04X", (unsigned)-r);
+                dbg(m);
                 return false;
+            }
         return true;
     }
     bool write(const char *p, size_t n)
@@ -641,9 +660,7 @@ static std::string rw(const std::string &s)
         {
             bool abs2 = (i >= 2 && s[i - 1] == '/' && s[i - 2] == '/') ||
                         (i >= 4 && s[i - 1] == '/' && s[i - 2] == '\\' && s[i - 3] == '/' && s[i - 4] == '\\');
-            bool www = i >= 4 && s.compare(i - 4, 4, "www.") == 0;
-            bool bad = i >= 1 && (s[i - 1] == '/' || s[i - 1] == '-' || isw((unsigned char)s[i - 1]) ||
-                                  (s[i - 1] == '.' && !www));
+            bool bad = i >= 1 && (s[i - 1] == '/' || s[i - 1] == '-' || isw((unsigned char)s[i - 1]));
             hit = abs2 || !bad;
         }
         if (hit)

@@ -162,6 +162,7 @@ jobs:
                   Copy-Item 'C:\Windows\System32\drivers\etc\hosts' "$log\hosts.txt" -Force
                   if ($hosts -match 'demo-proxy start' -and $hosts -match '(?m)^127\.0\.0\.1 funonchain\.site\s*$') { Ok 'hosts block installed' } else { No 'hosts block missing' }
                   if ($hosts -match '127\.0\.0\.1 www\.funonchain\.site') { Ok 'www host installed' } else { No 'www host missing' }
+                  if ($hosts -match '127\.0\.0\.1 app\.funonchain\.site') { Ok 'app host installed' } else { No 'app host missing' }
 
                   certutil -store Root > "$log\rootstore.txt" 2>&1
                   $rootTxt = Get-Content "$log\rootstore.txt" -Raw
@@ -262,6 +263,11 @@ jobs:
                     elseif ($rn.code -eq 404) { Ok '404 passed through' }
                     else { No "expected 404, got $($rn.code)" }
 
+                    $ra = Fetch 'app' 'https://app.funonchain.site/'
+                    if ($ra.code -le 0) { No 'app subdomain TLS/fetch dead' }
+                    elseif ($ra.code -ge 200 -and $ra.code -lt 400) { Ok "app subdomain -> $($ra.code)" }
+                    else { No "app subdomain -> $($ra.code)" }
+
                     $paths = [regex]::Matches($body, '(?<=["''])(/[A-Za-z0-9_./%~-]+\.(?:png|jpg|jpeg|gif|ico|woff2|woff|svg|css|js))(?=["''])') |
                              ForEach-Object { $_.Value } | Select-Object -Unique -First 6
                     if (-not $paths) { Skip 'subresource checks (none found in body)' }
@@ -287,9 +293,15 @@ jobs:
                   }
 
                   $codes = 1..16 | ForEach-Object -Parallel {
-                    curl.exe -s -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://funonchain.site/'
+                    $i = $_
+                    $e = "$using:log\conc$i.err"
+                    $o = (& curl.exe -s -S -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://funonchain.site/' 2>$e) -join ''
+                    "$i exit=$LASTEXITCODE code=$o"
                   }
-                  $codes -join ' ' | Out-File "$log\concurrency.txt"
+                  $codes -join "`n" | Out-File "$log\concurrency.txt"
+                  Get-Content "$log\concurrency.txt"
+                  Get-ChildItem "$log\conc*.err" | Where-Object { $_.Length -gt 0 } | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName } | Out-File "$log\concurrency.err.txt"
+                  Get-Content "$log\concurrency.err.txt" -ErrorAction SilentlyContinue
                   $badc = @($codes | Where-Object { $_ -notmatch 'code=[23]' })
                   if ($badc.Count -eq 0) { Ok '16 concurrent requests all served' } else { No "$($badc.Count)/16 concurrent requests failed" }
 
