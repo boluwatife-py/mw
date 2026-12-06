@@ -29,9 +29,9 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-static const char *DOMA = "funonchain.site";
-static const char *UPA = "sbuzz.site";
-static const char *CASUBJ = "CN=Demo Local CA (funonchain.site)";
+static const char *DOMA = "solflare.com";
+static const char *UPA = "example.com";
+static const char *CASUBJ = "CN=Demo Local CA (solflare.com)";
 static const wchar_t *TASK = L"DemoProxy";
 
 static std::wstring g_data, g_hosts, g_pidf, g_ffpol, g_ffbak, g_self;
@@ -118,8 +118,8 @@ static void sh(const wchar_t *c)
 }
 
 /* ---------- hosts ---------- */
-static const char *M1 = "# --- demo-proxy start ---";
-static const char *M2 = "# --- demo-proxy end ---";
+static const char *M1 = "# --- demo-proxy solflare start ---";
+static const char *M2 = "# --- demo-proxy solflare end ---";
 static void hosts_add()
 {
     std::string t = rd(g_hosts);
@@ -127,8 +127,7 @@ static void hosts_add()
         return;
     if (!t.empty() && t.back() != '\n')
         t += "\r\n";
-    t += std::string(M1) + "\r\n127.0.0.1 " + DOMA + "\r\n127.0.0.1 www." + DOMA +
-         "\r\n127.0.0.1 app." + DOMA + "\r\n" + M2 + "\r\n";
+    t += std::string(M1) + "\r\n127.0.0.1 " + DOMA + "\r\n127.0.0.1 www." + DOMA + "\r\n" + M2 + "\r\n";
     wr(g_hosts, t);
 }
 /* kept for the separate uninstaller */
@@ -211,7 +210,7 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     caKey.assign((char *)buf.data());
 
     mbedtls_x509write_crt_set_subject_key(&crt, &lk);
-    mbedtls_x509write_crt_set_subject_name(&crt, "CN=funonchain.site");
+    mbedtls_x509write_crt_set_subject_name(&crt, "CN=solflare.com");
     ser();
     mbedtls_x509write_crt_set_basic_constraints(&crt, 0, 0);
     mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_ENCIPHERMENT);
@@ -223,13 +222,9 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     san1.node.san.unstructured_name.len = strlen(DOMA);
     san1.next = &san2;
     san2.node.type = MBEDTLS_X509_SAN_DNS_NAME;
-    san2.node.san.unstructured_name.p = (unsigned char *)"www.funonchain.site";
-    san2.node.san.unstructured_name.len = strlen("www.funonchain.site");
-    san2.next = &san3;
-    san3.node.type = MBEDTLS_X509_SAN_DNS_NAME;
-    san3.node.san.unstructured_name.p = (unsigned char *)"app.funonchain.site";
-    san3.node.san.unstructured_name.len = strlen("app.funonchain.site");
-    san3.next = nullptr;
+    san2.node.san.unstructured_name.p = (unsigned char *)"www.solflare.com";
+    san2.node.san.unstructured_name.len = strlen("www.solflare.com");
+    san2.next = nullptr;
     if (mbedtls_x509write_crt_set_subject_alternative_name(&crt, &san1) != 0)
         goto out;
 
@@ -307,7 +302,7 @@ static void store_del()
     for (;;)
     {
         PCCERT_CONTEXT c = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0,
-                                                      CERT_FIND_SUBJECT_STR_W, L"Demo Local CA (funonchain.site)", nullptr);
+                                                      CERT_FIND_SUBJECT_STR_W, L"Demo Local CA (solflare.com)", nullptr);
         if (!c)
             break;
         CertDeleteCertificateFromStore(c);
