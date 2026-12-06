@@ -643,7 +643,7 @@ static std::string rw(const std::string &s)
             bool www = i >= 4 && s.compare(i - 4, 4, "www.") == 0;
             bool bad = i >= 1 && (s[i - 1] == '/' || s[i - 1] == '-' || isw((unsigned char)s[i - 1]) ||
                                   (s[i - 1] == '.' && !www));
-            hit = abs2 || !bad;`
+            hit = abs2 || !bad;
         }
         if (hit)
         {

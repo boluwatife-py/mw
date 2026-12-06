@@ -104,7 +104,7 @@ jobs:
           if ($raw.Contains([char]96)) {
             $i = 0
             Get-Content main.cpp | ForEach-Object { $i++; if ($_.Contains([char]96)) { Write-Host "backtick at line $i" } }
-            $raw.Replace([char]96,'') | Set-Content main.cpp -NoNewline
+            $raw.Replace([string][char]96,'') | Set-Content main.cpp -NoNewline
           }
           cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /I mbedtls/include `
              main.cpp /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
