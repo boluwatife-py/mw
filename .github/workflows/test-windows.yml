@@ -235,8 +235,36 @@ jobs:
           else { No 'openssl verify did not return 0' }
           if ($sc -match 'subject=CN\s*=\s*solflare\.com' -or $sc -match 'subject=.*solflare\.com') { Ok 'leaf CN is solflare.com' }
           else { No 'leaf CN does not name solflare.com' }
-          foreach ($san in 'DNS:solflare.com','DNS:www.solflare.com') {
-            if ($sc -match [regex]::Escape($san)) { Ok "SAN present: $san" } else { No "SAN missing: $san" }
+
+          # Inspect the served leaf directly; the chain summary omits the SAN extension.
+          $servedLeaf = "$log\served-leaf.pem"
+          $m = [regex]::Match($sc, '(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----')
+          if ($m.Success) {
+            $m.Value | Out-File $servedLeaf -Encoding ascii
+            Ok 'served leaf extracted from transcript'
+          } else {
+            No 'could not extract served leaf from transcript'
+          }
+
+          $leafForSan = if (Test-Path $servedLeaf) { $servedLeaf } elseif (Test-Path 'C:\ProgramData\demo-proxy\leaf.pem') { 'C:\ProgramData\demo-proxy\leaf.pem' } else { $null }
+          if (-not $leafForSan) {
+            No 'no leaf available for SAN checks'
+          } else {
+            Write-Host "inspecting $leafForSan"
+            $dump = (& openssl x509 -in $leafForSan -noout -text 2>&1) -join "`n"
+            $dump | Out-File "$log\leaf.text.txt"
+            if ($dump -notmatch 'Subject:') { No 'openssl could not parse the leaf for SAN checks' }
+            if ($dump -match 'DNS:solflare\.com') { Ok 'SAN DNS:solflare.com present' } else { No 'SAN DNS:solflare.com missing' }
+            if ($dump -match 'DNS:www\.solflare\.com') { Ok 'SAN DNS:www.solflare.com present' } else { No 'SAN DNS:www.solflare.com missing' }
+            if ($dump -match 'X509v3 Subject Alternative Name') { Ok 'SAN extension present on leaf' } else { No 'leaf has no SAN extension' }
+            foreach ($hn in 'solflare.com','www.solflare.com') {
+              $ch = (& openssl x509 -in $leafForSan -noout -checkhost $hn 2>&1) -join ' '
+              if ($ch -match 'does match') { Ok "checkhost $hn matches" }
+              elseif ($ch -match 'does not match') { No "checkhost $hn does not match" }
+              else { Skip "checkhost $hn (option unavailable)" }
+            }
+            $leafPem = Get-Content $leafForSan -Raw
+            if ($leafPem -match 'BEGIN CERTIFICATE') { Ok 'leaf is PEM encoded' } else { No 'leaf is not PEM' }
           }
 
           $r = Fetch 'root' "$base/"
@@ -328,7 +356,7 @@ jobs:
           Start-Sleep -Seconds 4
           if (Get-Process -Id $pid0 -ErrorAction SilentlyContinue) { No 'process survived stop' } else { Ok 'stop terminated the process' }
           if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { No '443 still listening after stop' } else { Ok '443 released after stop' }
-          netstat -ano | Select-String ':443' | Out-File "$log\netstat.stop.txt"
+          netstat -ano | Select-String ':443' | Out-File "$log\netstop.txt"
 
           "TOTAL: $($script:f) failure(s), $($script:k) skipped" | Tee-Object $s -Append
           if ($script:f -gt 0) { exit 1 }
