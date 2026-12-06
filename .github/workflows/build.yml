@@ -25,6 +25,9 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      SIGN_PFX_B64: ${{ secrets.SIGN_PFX_B64 }}
+      SIGN_PFX_PASS: ${{ secrets.SIGN_PFX_PASS }}
     steps:
       - name: Get the code
         uses: actions/checkout@v4
@@ -145,12 +148,10 @@ jobs:
           Write-Host "unblock OK"
 
       - name: Sign
-        if: ${{ secrets.SIGN_PFX_B64 != '' }}
+        if: ${{ env.SIGN_PFX_B64 != '' }}
         shell: pwsh
-        env:
-          SIGN_PFX_PASS: ${{ secrets.SIGN_PFX_PASS }}
         run: |
-          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\sign.pfx", [Convert]::FromBase64String("${{ secrets.SIGN_PFX_B64 }}"))
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\sign.pfx", [Convert]::FromBase64String($env:SIGN_PFX_B64))
           & signtool sign /f "$env:RUNNER_TEMP\sign.pfx" /p "$env:SIGN_PFX_PASS" `
             /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 .\main.exe
 
