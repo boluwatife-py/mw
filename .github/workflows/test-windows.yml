@@ -143,9 +143,9 @@ jobs:
           certutil -store Root > "$log\rootstore.txt" 2>&1
           $rootTxt = Get-Content "$log\rootstore.txt" -Raw
           if ($rootTxt -match 'Demo Local CA') { Ok 'CA in LocalMachine Root' } else { No 'CA not in Root store' }
-          $caCount = ([regex]::Matches($rootTxt, 'Demo Local CA')).Count
-          if ($caCount -eq 1) { Ok 'exactly one Demo Local CA in Root (no stale duplicates)' }
-          else { No "$caCount Demo Local CA entries in Root, expected 1" }
+          $caCerts = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Demo Local CA*' })
+          if ($caCerts.Count -eq 1) { Ok 'exactly one Demo Local CA in Root (no stale duplicates)' }
+          else { No "$($caCerts.Count) Demo Local CA entries in Root, expected 1" }
 
           foreach ($n in 'ca.pem','ca.key','leaf.pem','leaf.key') {
             if (Test-Path "C:\ProgramData\demo-proxy\$n") { Ok "material $n present" } else { No "material $n missing" }
