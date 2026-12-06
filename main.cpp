@@ -190,6 +190,8 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     mbedtls_x509write_crt_set_validity(&crt, "20260101000000", "20360101000000");
     mbedtls_x509write_crt_set_basic_constraints(&crt, 1, 0);
     mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_KEY_CERT_SIGN | MBEDTLS_X509_KU_CRL_SIGN);
+    mbedtls_x509write_crt_set_subject_key_identifier(&crt);
+    mbedtls_x509write_crt_set_authority_key_identifier(&crt);
     if (mbedtls_x509write_crt_pem(&crt, buf.data(), buf.size(), mbedtls_ctr_drbg_random, &g_drbg) < 0)
         goto out;
     caPem.assign((char *)buf.data());
@@ -202,6 +204,8 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     ser();
     mbedtls_x509write_crt_set_basic_constraints(&crt, 0, 0);
     mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_ENCIPHERMENT);
+    mbedtls_x509write_crt_set_subject_key_identifier(&crt);
+    mbedtls_x509write_crt_set_authority_key_identifier(&crt);
 
     san1.node.type = MBEDTLS_X509_SAN_DNS_NAME;
     san1.node.san.unstructured_name.p = (unsigned char *)DOMA;
