@@ -34,7 +34,24 @@ static const wchar_t *TASK = L"DemoProxy";
 
 static std::wstring g_data, g_hosts, g_pidf, g_ffpol, g_ffbak, g_self;
 
+static void dbg(const char *msg)
+{
+    FILE *f = nullptr;
+    if (!_wfopen_s(&f, (g_data + L"startup.log").c_str(), L"ab"))
+    {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d  %s\n",
+                t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
+        fclose(f);
+    }
+    OutputDebugStringA(msg);
+    OutputDebugStringA("\n");
+}
+
 static std::string rd(const std::wstring &p)
+
+    static std::string rd(const std::wstring &p)
 {
     std::string o;
     FILE *f = nullptr;
@@ -146,6 +163,8 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     mbedtls_x509write_crt_init(&crt);
     std::vector<unsigned char> buf(16384);
     bool ok = false;
+    /* set_serial_raw stores the pointer, so this must outlive the call */
+    unsigned char serial[16];
 
     auto gen = [&](mbedtls_pk_context *k) -> bool
     {
@@ -156,9 +175,8 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
     };
     auto ser = [&]
     {
-        unsigned char s[16];
-        mbedtls_ctr_drbg_random(&g_drbg, s, sizeof s);
-        mbedtls_x509write_crt_set_serial_raw(&crt, s, sizeof s);
+        mbedtls_ctr_drbg_random(&g_drbg, serial, sizeof serial);
+        mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof serial);
     };
     if (!gen(&cak) || !gen(&lk))
         goto out;
@@ -258,6 +276,23 @@ static void store_del()
         CertDeleteCertificateFromStore(c);
     }
     CertCloseStore(st, 0);
+}
+static bool load_sys_ca()
+{
+    static const DWORD locs[] = {CERT_SYSTEM_STORE_LOCAL_MACHINE, CERT_SYSTEM_STORE_CURRENT_USER};
+    size_t n = 0;
+    for (DWORD loc : locs)
+    {
+        HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, loc, L"ROOT");
+        if (!st)
+            continue;
+        PCCERT_CONTEXT c = nullptr;
+        while ((c = CertEnumCertificatesInStore(st, c)) != nullptr)
+            if (mbedtls_x509_crt_parse_der(&g_caBundle, c->pbCertEncoded, c->cbCertEncoded) == 0)
+                n++;
+        CertCloseStore(st, 0);
+    }
+    return n > 0;
 }
 static void firefox(bool on)
 {
@@ -982,15 +1017,25 @@ static void kill_pid()
     rm(g_pidf);
     Sleep(250);
 }
-static void install()
+static bool install()
 {
+    dbg("hosts");
     hosts_add();
     flushdns();
     std::string ca, cak, lf, lfk;
+    dbg("mkcert");
     if (!mkcert(ca, cak, lf, lfk))
-        return;
+    {
+        dbg("mkcert failed");
+        return false;
+    }
+    dbg("store_add");
     if (!store_add(ca))
-        return;
+    {
+        dbg("store_add failed");
+        return false;
+    }
+    dbg("write material");
     wr(g_data + L"ca.pem", ca);
     wr(g_data + L"ca.key", cak);
     wr(g_data + L"leaf.pem", lf);
@@ -999,6 +1044,7 @@ static void install()
     std::wstring t = L"schtasks /create /tn " + std::wstring(TASK) + L" /tr \"\\\"" + g_self +
                      L"\\\"\" /sc onstart /ru SYSTEM /rl highest /f >nul 2>&1";
     sh(t.c_str());
+    return true;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
@@ -1014,6 +1060,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     g_ffpol = L"C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json";
     g_ffbak = g_data + L"policies.bak";
     CreateDirectoryW(g_data.c_str(), nullptr);
+
+    dbg("--- start ---");
+    mbedtls_entropy_init(&g_ent);
+    mbedtls_ctr_drbg_init(&g_drbg);
+    if (mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_ent, PERS, sizeof PERS - 1))
+    {
+        dbg("drbg seed failed");
+        return 1;
+    }
+    dbg("drbg ready");
 
     std::wstring cmd = GetCommandLineW();
     WSADATA w{};
@@ -1047,9 +1103,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 
     if (!installed)
     {
-        install();
-        if (!ex(g_data + L"leaf.pem"))
+        dbg("installing");
+        if (!install() || !ex(g_data + L"leaf.pem"))
+        {
+            dbg("install failed");
             return 1;
+        }
+        dbg("install done");
     }
 
     kill_pid();
@@ -1058,10 +1118,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     if (!port_free(443))
         return 1;
 
-    mbedtls_entropy_init(&g_ent);
-    mbedtls_ctr_drbg_init(&g_drbg);
-    if (mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_ent, PERS, sizeof PERS - 1))
-        return 1;
     mbedtls_x509_crt_init(&g_leafCrt);
     mbedtls_pk_init(&g_leafKey);
     mbedtls_x509_crt_init(&g_caBundle);
@@ -1084,7 +1140,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     mbedtls_ssl_config_defaults(&g_cliConf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
     mbedtls_ssl_conf_rng(&g_cliConf, mbedtls_ctr_drbg_random, &g_drbg);
     mbedtls_ssl_conf_authmode(&g_cliConf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_x509_crt_parse_path(&g_caBundle, nullptr);
+    if (!load_sys_ca())
+    {
+        dbg("no roots loaded");
+        return 1;
+    }
+    dbg("roots loaded");
     mbedtls_ssl_conf_ca_chain(&g_cliConf, &g_caBundle, nullptr);
     mbedtls_ssl_conf_min_tls_version(&g_cliConf, MBEDTLS_SSL_VERSION_TLS1_2);
     mbedtls_ssl_conf_alpn_protocols(&g_cliConf, PROTOS);
@@ -1096,6 +1157,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, 128))
         return 1;
+    dbg("listening");
     wr(g_pidf, std::to_string(GetCurrentProcessId()));
 
     for (;;)
