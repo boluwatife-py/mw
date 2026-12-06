@@ -1054,7 +1054,7 @@ static void handle(SOCKET raw)
                 if (res.body.empty())
                 {
                     std::string m;
-                    if (u.read(m) <= 0)
+                    if (u->read(m) <= 0)
                         break;
                     res.body.swap(m);
                 }
