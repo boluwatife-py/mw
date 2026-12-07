@@ -354,10 +354,13 @@ jobs:
           # marker is stored, and it also proves the stub decodes our method and honours config.
           $t = Join-Path $env:RUNNER_TEMP 'sfxtest'
           Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path $t | Out-Null
-          $target = Join-Path $t 'out'
-          [IO.File]::WriteAllText((Join-Path $t 'probe.txt'), 'hello')
-          & $zip a -t7z -m0=lzma2:d64m (Join-Path $t 'p.7z') (Join-Path $t 'probe.txt')
+          $src = Join-Path $t 'src'
+          $run = Join-Path $t 'run'
+          $target = Join-Path $run 'out'
+          New-Item -ItemType Directory -Path $t -Force | Out-Null
+          New-Item -ItemType Directory -Path $src, $run | Out-Null
+          [IO.File]::WriteAllText((Join-Path $src 'probe.txt'), 'hello')
+          & $zip a -t7z -m0=lzma2:d64m (Join-Path $t 'p.7z') (Join-Path $src 'probe.txt')
           if ($LASTEXITCODE -ne 0) { throw "self-test payload failed" }
 
           $cfgText = ';!@Install@!UTF-8!' + "`r`n" +
@@ -365,17 +368,31 @@ jobs:
                      'GUIMode="2"' + "`r`n" +
                      'OverwriteMode="1"' + "`r`n" +
                      ';!@InstallEnd@!' + "`r`n"
-          [IO.File]::WriteAllText((Join-Path $t 'cfg.txt'), $cfgText, [Text.Encoding]::ASCII)
+          [IO.File]::WriteAllText((Join-Path $run 'cfg.txt'), $cfgText, [Text.Encoding]::ASCII)
 
-          $test = Join-Path $t 'test.exe'
-          cmd /c copy /b "`"$stub`"" + "`"$(Join-Path $t 'cfg.txt')`"" + "`"$(Join-Path $t 'p.7z')`"" "`"$test`""
+          # The exe gets its own empty folder: a stub that ignores InstallPath extracts next to
+          # itself, and any file already sitting there raises an overwrite dialog nobody clicks.
+          $test = Join-Path $run 'test.exe'
+          cmd /c copy /b "`"$stub`"" + "`"$(Join-Path $run 'cfg.txt')`"" + "`"$(Join-Path $t 'p.7z')`"" "`"$test`""
 
-          $p = Start-Process -FilePath $test -PassThru
-          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "SFX self-test hung" }
+          $p = Start-Process -FilePath $test -WorkingDirectory $run -ArgumentList '-y' -PassThru
+          if (-not $p.WaitForExit(90000)) {
+            Get-ChildItem $t -Recurse | ForEach-Object { Write-Host "  $($_.FullName)" }
+            $p.Kill(); $p.WaitForExit(5000)
+            if (Test-Path (Join-Path $target 'probe.txt')) {
+              throw "SFX self-test hung after extracting correctly - InstallPath works, stub blocks on a dialog"
+            }
+            throw "SFX self-test hung without extracting; tree dumped above"
+          }
           if ($p.ExitCode -ne 0) { throw "SFX self-test exit code $($p.ExitCode)" }
 
-          $landed = Get-ChildItem -Path $t -Recurse -Filter 'probe.txt' |
-                    Where-Object { $_.FullName -ne (Join-Path $t 'probe.txt') } | Select-Object -First 1
+          # Some stubs relaunch themselves and return early; give the payload a moment to land.
+          $landed = $null
+          for ($i = 0; $i -lt 30 -and -not $landed; $i++) {
+            $landed = Get-ChildItem -Path $run -Recurse -Filter 'probe.txt' -ErrorAction SilentlyContinue |
+                      Select-Object -First 1
+            if (-not $landed) { Start-Sleep -Milliseconds 500 }
+          }
           if (-not $landed) { throw "stub did not extract through its config" }
           if ($landed.FullName -like "$target*") {
             Write-Host "self-test OK, InstallPath honoured"
