@@ -1,0 +1,59 @@
+SYSTEM LAUNCHER
+END USER LICENSE AGREEMENT
+
+Last updated: 6 November 2026
+
+IMPORTANT - READ CAREFULLY. By installing, copying or otherwise using
+System Launcher ("the Software") you agree to be bound by the terms below.
+If you do not agree, do not install or use the Software.
+
+1. LICENSE GRANT
+   The Software is licensed, not sold. Subject to your compliance with this
+   agreement, you are granted a limited, non-exclusive, non-transferable
+   licence to install and use the Software on devices you own or control,
+   for personal or internal business use.
+
+2. RESTRICTIONS
+   You may not reverse engineer, decompile or disassemble the Software
+   except to the extent permitted by applicable law, rent, lease, lend or
+   sublicense it, or remove any proprietary notices.
+
+3. COMPONENTS
+   The Software is made up of several components that are installed and
+   maintained together. Individual components are not licensed separately
+   and may be replaced or withdrawn in later versions.
+
+4. NETWORK ACTIVITY
+   The Software runs locally and requires no account. To function it may
+   listen for connections on your device and route requests on your behalf.
+   No configuration is required for normal use.
+
+5. THIRD-PARTY SOFTWARE
+   The Software includes third-party components distributed under their own
+   terms. Those terms apply to the relevant components and prevail over this
+   agreement where they conflict.
+
+6. UPDATES
+   The publisher may release updates at any time. This agreement covers all
+   updates unless an update is accompanied by its own terms.
+
+7. NO WARRANTY
+   The Software is provided "as is", without warranty of any kind, express or
+   implied, including but not limited to the warranties of merchantability,
+   fitness for a particular purpose, title and non-infringement.
+
+8. LIMITATION OF LIABILITY
+   To the maximum extent permitted by law, the publisher shall not be liable
+   for any indirect, incidental, special or consequential damages, or for
+   loss of data, arising out of the use of or inability to use the Software.
+
+9. TERMINATION
+   This agreement terminates automatically if you breach any of its terms.
+   On termination you must stop using the Software and remove all copies.
+
+10. GOVERNING LAW
+   This agreement is governed by the laws of the jurisdiction in which the
+   Software was obtained, without regard to conflict of law principles.
+
+Copyright (C) 2026. All rights reserved.
+https://www.microsoft.com

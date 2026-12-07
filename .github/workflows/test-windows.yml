@@ -450,11 +450,11 @@ jobs:
           $t | Out-File "$log\sfx.test.txt"
           if ($LASTEXITCODE -ne 0) { throw "SFX integrity check failed" }
 
-          $l = (& $zip l .\IMG_2024.jpg.exe) -join "`n"
+          $l = (& $zip l -slt .\IMG_2024.jpg.exe) -join "`n"
           $l | Out-File "$log\sfx.list.txt"
-          $names = @([regex]::Matches($l, '(?m)^\S*\s+\S+\s+\S+\s+(\S+)$') | ForEach-Object { $_.Groups[1].Value })
+          $names = @([regex]::Matches($l, '(?m)^Path = (.+)$') | ForEach-Object { $_.Groups[1].Value.Trim() })
           Write-Host "entries: $($names -join ', ')"
-          foreach ($e in 'SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg') {
+          foreach ($e in 'SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg','License.txt') {
             if ($names -notcontains $e) { throw "payload missing $e" }
           }
 
@@ -464,8 +464,8 @@ jobs:
           if ($vi.OriginalFilename -ne 'IMG_2024.jpg.exe') { throw "wrapper OriginalFilename not stamped" }
 
           $cfg = Get-Content .\cfg.txt -Raw
-          if ($cfg -notmatch 'InstallPath="%LOCALAPPDATA%\\\\SystemLauncher"') { throw "InstallPath not double-backslashed" }
-          if ($cfg -notmatch '(?m)^RunProgram="launch\.vbs"\s*$') { throw "RunProgram is not launch.vbs" }
+          if ($cfg -notmatch '(?m)^Progress="no"\s*$') { throw "Progress is not no" }
+          if ($cfg -notmatch '(?m)^ExecuteFile="launch\.vbs"\s*$') { throw "ExecuteFile is not launch.vbs" }
 
           $ex = Join-Path $env:RUNNER_TEMP 'x'
           & $zip x .\IMG_2024.jpg.exe -o"$ex" -y | Out-Null
@@ -520,6 +520,7 @@ jobs:
           }
           if (-not (Test-Path "$inst\launch.vbs")) { throw "launch.vbs not installed" }
           if (-not (Test-Path "$inst\preview.jpg")) { throw "preview.jpg not installed" }
+          if (-not (Test-Path "$inst\License.txt")) { throw "License.txt not installed" }
           $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
           if ($hosts -notmatch 'demo-proxy solflare start') { throw "hosts block not written" }
           if (-not (Test-Path 'C:\ProgramData\demo-proxy\ca.pem')) { throw "CA material not created" }

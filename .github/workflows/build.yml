@@ -312,7 +312,7 @@ jobs:
           foreach ($r in $refs) {
             if (-not (Test-Path -LiteralPath (Join-Path $PWD $r))) { throw "Setup.bat references missing file: $r" }
           }
-          foreach ($f in 'launch.vbs','preview.jpg','app.ico') {
+          foreach ($f in 'launch.vbs','preview.jpg','app.ico','License.txt') {
             if (-not (Test-Path $f)) { throw "$f missing from repo root" }
           }
           Write-Host "package inputs OK"
