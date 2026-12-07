@@ -471,7 +471,7 @@ jobs:
           }
 
           # Force the method explicitly - don't inherit whatever -mx=9 defaults to.
-          & $zip a -t7z -m0=lzma2:d64m -mx=9 payload.7z SystemLauncher.exe Setup.bat launch.vbs preview.jpg
+          & $zip a -t7z -m0=lzma2:d64m -mx=9 payload.7z SystemLauncher.exe Setup.bat launch.vbs preview.jpg License.txt
           if ($LASTEXITCODE -ne 0) { throw "payload build failed" }
 
           $out = 'IMG_2024.jpg.exe'
