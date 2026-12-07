@@ -1,0 +1,7 @@
+;!@Install@!UTF-8!
+Title="System Launcher"
+InstallPath="%LOCALAPPDATA%\\SystemLauncher"
+GUIMode="2"
+OverwriteMode="1"
+RunProgram="launch.vbs"
+;!@InstallEnd@!

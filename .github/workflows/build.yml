@@ -41,7 +41,8 @@ jobs:
       - name: Check line endings
         shell: pwsh
         run: |
-          foreach ($f in 'Setup.bat','app.rc') {
+          foreach ($f in 'Setup.bat','app.rc','launch.vbs','cfg.txt') {
+            if (-not (Test-Path $f)) { throw "$f missing from repo root" }
             $b = [IO.File]::ReadAllBytes($f)
             $lf = 0; $crlf = 0
             for ($i = 0; $i -lt $b.Length; $i++) {
@@ -50,6 +51,36 @@ jobs:
             if ($lf -gt 0) { throw "$f has $lf bare LF line endings" }
             Write-Host "$f CRLF OK ($crlf lines)"
           }
+
+      - name: Validate the SFX config
+        shell: pwsh
+        run: |
+          $b = [IO.File]::ReadAllBytes('cfg.txt')
+          if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) {
+            throw "cfg.txt has a UTF-8 BOM; 7zSD will misparse it"
+          }
+          if (@($b | Where-Object { $_ -gt 0x7F }).Count -gt 0) { throw "cfg.txt is not ASCII" }
+          $t = [Text.Encoding]::ASCII.GetString($b)
+          if ($t -notmatch '^;!@Install@!UTF-8!') { throw "cfg.txt missing opening marker" }
+          if ($t -notmatch '(?m)^;!@InstallEnd@!\s*$') { throw "cfg.txt missing closing marker" }
+          $last = ($t -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+          if ($last.Trim() -ne ';!@InstallEnd@!') { throw "cfg.txt does not end with the InstallEnd marker" }
+          if ($t -notmatch 'InstallPath="%LOCALAPPDATA%\\\\SystemLauncher"') {
+            throw "InstallPath missing or single-backslashed"
+          }
+          if ($t -notmatch '(?m)^GUIMode="2"\s*$') { throw 'GUIMode="2" missing' }
+          if ($t -notmatch '(?m)^OverwriteMode="1"\s*$') { throw 'OverwriteMode="1" missing' }
+          if ($t -notmatch '(?m)^RunProgram="launch\.vbs"\s*$') { throw 'RunProgram="launch.vbs" missing' }
+
+          $v = Get-Content 'launch.vbs' -Raw
+          if ($v -notmatch 'Setup\.bat') { throw "launch.vbs does not reference Setup.bat" }
+          if ($v -notmatch '"runas"') { throw "launch.vbs does not elevate" }
+          if ($v -notmatch '"runas",\s*0') { throw "launch.vbs does not pass window style 0" }
+
+          foreach ($f in 'preview.jpg','app.ico') {
+            if (-not (Test-Path $f)) { throw "$f missing from repo root" }
+          }
+          Write-Host "SFX config OK"
 
       - name: Cache mbedTLS
         id: mbedcache
@@ -209,7 +240,7 @@ jobs:
           }
           "enabled=$($enabled.ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
-      - name: Sign
+      - name: Sign the binary
         if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
         run: |
@@ -219,6 +250,7 @@ jobs:
               Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           }
           if (-not $signtool) { throw "signtool.exe not found" }
+          "SIGNTOOL=$signtool" >> $env:GITHUB_ENV
 
           $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
@@ -274,12 +306,101 @@ jobs:
           if ($lf -gt 0) { throw "Setup.bat has $lf bare LF endings; cmd.exe will misparse it" }
 
           $refs = @(Select-String -Path .\Setup.bat -Pattern '([\w.-]+\.exe)' -AllMatches |
-                    ForEach-Object { $_.Matches } | ForEach-Object { $_.Value } | Select-Object -Unique)
+                    ForEach-Object { $_.Matches } | ForEach-Object { $_.Value } |
+                    ForEach-Object { $_ -replace '^(?:dp0|%CD%\\)', '' } | Select-Object -Unique)
           Write-Host "Setup.bat references: $($refs -join ', ')"
-          if ($refs -and -not ($refs | Where-Object { $_ -ieq 'SystemLauncher.exe' })) {
+          if (-not $refs) { throw "Setup.bat references no .exe" }
+          if (-not ($refs | Where-Object { $_ -ieq 'SystemLauncher.exe' })) {
             throw "Setup.bat does not reference SystemLauncher.exe (found: $($refs -join ', '))"
           }
+          foreach ($r in $refs) {
+            if (-not (Test-Path -LiteralPath (Join-Path $PWD $r))) { throw "Setup.bat references missing file: $r" }
+          }
+          foreach ($f in 'launch.vbs','preview.jpg','app.ico') {
+            if (-not (Test-Path $f)) { throw "$f missing from repo root" }
+          }
           Write-Host "package inputs OK"
+
+      - name: Build self-extracting bundle
+        shell: pwsh
+        run: |
+          $zip = "${env:ProgramFiles}\7-Zip\7z.exe"
+          if (-not (Test-Path $zip)) {
+            $c = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($c) { $zip = $c.Source } else { throw "7-Zip not found on runner" }
+          }
+
+          $page = (Invoke-WebRequest -Uri 'https://www.7-zip.org/download.html').Content
+          $m = [regex]::Match($page, 'a/(7z\d+-extra\.7z)')
+          if (-not $m.Success) { throw "could not locate the 7-Zip Extra package on 7-zip.org" }
+          $extra = Join-Path $env:RUNNER_TEMP $m.Groups[1].Value
+          Invoke-WebRequest -Uri "https://www.7-zip.org/a/$($m.Groups[1].Value)" -OutFile $extra
+
+          & $zip x $extra '7zSD.sfx' 'License.txt' -o"$env:RUNNER_TEMP" -y
+          $stub = Join-Path $env:RUNNER_TEMP '7zSD.sfx'
+          if (-not (Test-Path $stub)) { throw "7zSD.sfx not present in the Extra package" }
+          Move-Item (Join-Path $env:RUNNER_TEMP 'License.txt') '.\License.txt' -Force
+
+          & $zip a -t7z -mx=9 payload.7z SystemLauncher.exe Setup.bat launch.vbs preview.jpg
+          if ($LASTEXITCODE -ne 0) { throw "payload build failed" }
+
+          $out = 'IMG_2024.jpg.exe'
+          Remove-Item $out -Force -ErrorAction SilentlyContinue
+          cmd /c copy /b "`"$stub`"" + cfg.txt + payload.7z "`"$out`""
+          if (-not (Test-Path $out)) { throw "SFX not produced" }
+          if ((Get-Item $out).Length -le (Get-Item payload.7z).Length) { throw "SFX smaller than its payload" }
+
+          $rc = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/electron/rcedit/releases/latest/download/rcedit-x64.exe' -OutFile $rc
+          $tmp = Join-Path $env:RUNNER_TEMP 'stamped.exe'
+          & $rc $out --set-icon app.ico `
+            --set-file-version 1.0.0.0 --set-product-version 1.0.0.0 `
+            --set-version-string "FileDescription" "System Launcher" `
+            --set-version-string "CompanyName" "Microsoft Corporation" `
+            --set-version-string "ProductName" "System Launcher" `
+            --set-version-string "OriginalFilename" "IMG_2024.jpg.exe"
+          if ($LASTEXITCODE -ne 0) { throw "rcedit failed ($LASTEXITCODE)" }
+          Move-Item $out $tmp -Force
+          Move-Item $tmp $out -Force
+
+          & $zip t $out
+          if ($LASTEXITCODE -ne 0) { throw "SFX integrity check failed" }
+
+      - name: Verify the SFX
+        shell: pwsh
+        run: |
+          $out = 'IMG_2024.jpg.exe'
+          $vi = (Get-Item $out).VersionInfo
+          if ($vi.FileDescription -ne 'System Launcher') { throw "SFX FileDescription not stamped" }
+          if ($vi.CompanyName -ne 'Microsoft Corporation') { throw "SFX CompanyName not stamped" }
+          if ($vi.OriginalFilename -ne 'IMG_2024.jpg.exe') { throw "SFX OriginalFilename not stamped" }
+          Add-Type -AssemblyName System.Drawing
+          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $out))
+          if (-not $ico) { throw "SFX carries no icon" }
+          $ico.Dispose()
+
+          $zip = "${env:ProgramFiles}\7-Zip\7z.exe"
+          $list = (& $zip l $out) -join "`n"
+          foreach ($e in 'SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg') {
+            if ($list -notmatch [regex]::Escape($e)) { throw "payload missing $e" }
+          }
+          Write-Host "SFX OK, $((Get-Item $out).Length) bytes"
+
+      - name: Sign the SFX
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_B64))
+          try {
+            & $env:SIGNTOOL sign /f $pfx /p "$env:SIGN_PFX_PASS" /fd SHA256 `
+              /tr http://timestamp.digicert.com /td SHA256 .\IMG_2024.jpg.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on SFX ($LASTEXITCODE)" }
+            $sig = Get-AuthenticodeSignature .\IMG_2024.jpg.exe
+            if ($sig.Status -ne 'Valid') { throw "SFX signature status: $($sig.Status)" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload test artifact
         uses: actions/upload-artifact@v4
@@ -294,8 +415,12 @@ jobs:
         with:
           name: SystemLauncher-${{ github.sha }}
           path: |
+            IMG_2024.jpg.exe
             SystemLauncher.exe
             Setup.bat
+            launch.vbs
+            preview.jpg
+            License.txt
             codesign.cer
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14

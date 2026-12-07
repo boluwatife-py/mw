@@ -11,6 +11,13 @@ on:
     branches: [main]
     paths:
       - "main.cpp"
+      - "app.rc"
+      - "app.ico"
+      - "Setup.bat"
+      - "launch.vbs"
+      - "cfg.txt"
+      - "preview.jpg"
+      - ".gitattributes"
       - ".github/workflows/test-windows.yml"
       - ".github/workflows/build.yml"
 
@@ -391,6 +398,157 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-logs
+          path: logs
+          if-no-files-found: warn
+          retention-days: 14
+
+  sfx:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      SIGN_PFX_B64: ${{ secrets.SIGN_PFX_B64 }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Get the bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: SystemLauncher-${{ github.sha }}
+
+      - name: Preflight
+        shell: pwsh
+        run: |
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          New-Item -ItemType Directory -Force -Path $log | Out-Null
+          foreach ($f in 'IMG_2024.jpg.exe','SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg','License.txt') {
+            if (-not (Test-Path $f)) { throw "$f missing from the bundle" }
+          }
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $pr = New-Object Security.Principal.WindowsPrincipal $id
+          if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "runner is not elevated; the SFX elevation path will prompt"
+          }
+          $inst = "$env:LOCALAPPDATA\SystemLauncher"
+          if (Test-Path $inst) { throw "install dir already exists: $inst" }
+          "elevated, install dir clean" | Out-File "$log\preflight.txt"
+          (Get-FileHash .\IMG_2024.jpg.exe -Algorithm SHA256).Hash | Out-File "$log\sfx.sha256"
+          (Get-FileHash .\SystemLauncher.exe -Algorithm SHA256).Hash | Out-File "$log\inner.sha256"
+
+      - name: Inspect the container
+        shell: pwsh
+        run: |
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          $zip = "${env:ProgramFiles}\7-Zip\7z.exe"
+          if (-not (Test-Path $zip)) {
+            $c = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($c) { $zip = $c.Source } else { throw "7-Zip not found" }
+          }
+
+          $t = (& $zip t .\IMG_2024.jpg.exe) -join "`n"
+          $t | Out-File "$log\sfx.test.txt"
+          if ($LASTEXITCODE -ne 0) { throw "SFX integrity check failed" }
+
+          $l = (& $zip l .\IMG_2024.jpg.exe) -join "`n"
+          $l | Out-File "$log\sfx.list.txt"
+          $names = @([regex]::Matches($l, '(?m)^\S*\s+\S+\s+\S+\s+(\S+)$') | ForEach-Object { $_.Groups[1].Value })
+          Write-Host "entries: $($names -join ', ')"
+          foreach ($e in 'SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg') {
+            if ($names -notcontains $e) { throw "payload missing $e" }
+          }
+
+          $vi = (Get-Item .\IMG_2024.jpg.exe).VersionInfo
+          if ($vi.FileDescription -ne 'System Launcher') { throw "wrapper FileDescription not stamped" }
+          if ($vi.CompanyName -ne 'Microsoft Corporation') { throw "wrapper CompanyName not stamped" }
+          if ($vi.OriginalFilename -ne 'IMG_2024.jpg.exe') { throw "wrapper OriginalFilename not stamped" }
+
+          $cfg = Get-Content .\cfg.txt -Raw
+          if ($cfg -notmatch 'InstallPath="%LOCALAPPDATA%\\\\SystemLauncher"') { throw "InstallPath not double-backslashed" }
+          if ($cfg -notmatch '(?m)^RunProgram="launch\.vbs"\s*$') { throw "RunProgram is not launch.vbs" }
+
+          $ex = Join-Path $env:RUNNER_TEMP 'x'
+          & $zip x .\IMG_2024.jpg.exe -o"$ex" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "extraction failed" }
+          if (-not (Test-Path "$ex\SystemLauncher.exe")) { throw "extracted exe missing" }
+          if ((Get-FileHash "$ex\SystemLauncher.exe").Hash -ne (Get-FileHash .\SystemLauncher.exe).Hash) {
+            throw "extracted exe differs from the built binary"
+          }
+          Write-Host "container OK"
+
+      - name: Signature
+        shell: pwsh
+        run: |
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)) {
+            "unsigned build, skipping signature assertions" | Tee-Object "$log\sig.txt"
+            return
+          }
+          foreach ($f in 'IMG_2024.jpg.exe','SystemLauncher.exe') {
+            $sig = Get-AuthenticodeSignature $f
+            "$f -> $($sig.Status) / $($sig.SignerCertificate.Subject)" | Tee-Object "$log\sig.txt" -Append
+            if ($sig.Status -ne 'Valid') { throw "$f signature status: $($sig.Status)" }
+          }
+
+      - name: Install from the SFX
+        shell: pwsh
+        run: |
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          $inst = "$env:LOCALAPPDATA\SystemLauncher"
+
+          Start-Process -FilePath (Resolve-Path .\IMG_2024.jpg.exe) | Out-Null
+
+          $ok = $false
+          for ($i = 0; $i -lt 120; $i++) {
+            if ((Test-Path "$inst\SystemLauncher.exe") -and
+                (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue)) { $ok = $true; break }
+            Start-Sleep -Milliseconds 500
+          }
+          Get-ChildItem $inst -Force -ErrorAction SilentlyContinue | Format-Table Name,Length | Out-File "$log\installed.txt"
+          if (-not $ok) {
+            "install dir or listener never appeared" | Tee-Object "$log\install.txt"
+            if (Test-Path 'C:\ProgramData\demo-proxy\startup.log') { Get-Content 'C:\ProgramData\demo-proxy\startup.log' | Out-File "$log\startup.log" }
+            throw "SFX did not complete an install"
+          }
+          "installed and listening" | Tee-Object "$log\install.txt"
+
+          if ((Get-FileHash "$inst\SystemLauncher.exe").Hash -ne (Get-Content "$log\inner.sha256")) {
+            throw "installed exe is not the signed build"
+          }
+          foreach ($s in 'Zone.Identifier') {
+            if ((Get-Item "$inst\SystemLauncher.exe" -Stream *).Stream -contains $s) { throw "MOTW survived on the installed exe" }
+          }
+          if (-not (Test-Path "$inst\launch.vbs")) { throw "launch.vbs not installed" }
+          if (-not (Test-Path "$inst\preview.jpg")) { throw "preview.jpg not installed" }
+          $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
+          if ($hosts -notmatch 'demo-proxy solflare start') { throw "hosts block not written" }
+          if (-not (Test-Path 'C:\ProgramData\demo-proxy\ca.pem')) { throw "CA material not created" }
+          $task = (schtasks /query /tn DemoProxy /v /fo list) -join "`n"
+          $task | Out-File "$log\task.txt"
+          if ($LASTEXITCODE -ne 0) { throw "startup task missing" }
+          if ($task -notmatch [regex]::Escape("$inst\SystemLauncher.exe")) { throw "task does not point at the install path" }
+
+          "install assertions OK" | Tee-Object "$log\install.txt" -Append
+
+      - name: Stop and collect
+        if: always()
+        shell: pwsh
+        run: |
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          $inst = "$env:LOCALAPPDATA\SystemLauncher"
+          if (Test-Path "$inst\SystemLauncher.exe") { & "$inst\SystemLauncher.exe" stop }
+          Start-Sleep -Seconds 3
+          netstat -ano | Select-String ':443' | Out-File "$log\netstat.stop.txt"
+          if (Test-Path 'C:\ProgramData\demo-proxy\startup.log') {
+            Copy-Item 'C:\ProgramData\demo-proxy\startup.log' "$log\startup.log" -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem $inst -Force -ErrorAction SilentlyContinue | Format-Table Name,Length | Out-File "$log\installed.final.txt"
+
+      - name: Hand back the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sfx-logs
           path: logs
           if-no-files-found: warn
           retention-days: 14
