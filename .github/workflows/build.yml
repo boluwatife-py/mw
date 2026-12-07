@@ -352,17 +352,52 @@ jobs:
           Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
           $src = Join-Path $t 'src'
           $run = Join-Path $t 'run'
-          $proof = Join-Path $t 'proof.txt'
+          $proof = Join-Path $env:TEMP 'sfxproof.txt'
+          Remove-Item $proof -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $t -Force | Out-Null
           New-Item -ItemType Directory -Path $src, $run | Out-Null
           [IO.File]::WriteAllText((Join-Path $src 'probe.txt'), 'hello')
           Copy-Item "$env:SystemRoot\System32\whoami.exe" (Join-Path $src 'setup.exe')
-          & $zip a -t7z -m0=lzma2:d64m (Join-Path $t 'p.7z') (Join-Path $src 'probe.txt') (Join-Path $src 'setup.exe')
+
+          # RunProgram must be a bare relative name: the stub prefixes "." + separator, so an
+          # absolute path arrives as ".\C:\..." and CreateProcess can't resolve it.
+          # probe.exe records its cwd and its neighbours to %TEMP%\sfxproof.txt.
+          $c = Join-Path $t 'probe.c'
+          Set-Content -LiteralPath $c -Encoding ascii -Value @(
+            '#include <windows.h>',
+            '#include <stdio.h>',
+            'int wmain(void)',
+            '{',
+            '  wchar_t cwd[MAX_PATH], tmp[MAX_PATH], out[MAX_PATH];',
+            '  WIN32_FIND_DATAW fd;',
+            '  HANDLE h;',
+            '  FILE *f = NULL;',
+            '  GetCurrentDirectoryW(MAX_PATH, cwd);',
+            '  GetTempPathW(MAX_PATH, tmp);',
+            '  swprintf_s(out, MAX_PATH, L"%s%s", tmp, L"sfxproof.txt");',
+            '  if (_wfopen_s(&f, out, L"w, ccs=UTF-8") != 0 || !f) return 1;',
+            '  fwprintf(f, L"%s\n", cwd);',
+            '  h = FindFirstFileW(L"*", &fd);',
+            '  if (h != INVALID_HANDLE_VALUE) {',
+            '    do { fwprintf(f, L"%s\n", fd.cFileName); } while (FindNextFileW(h, &fd));',
+            '    FindClose(h);',
+            '  }',
+            '  fclose(f);',
+            '  return 0;',
+            '}'
+          )
+          Push-Location $t
+          & cl /nologo /O1 /MT /DUNICODE /D_UNICODE "/Fe$(Join-Path $src 'probe.exe')" $c
+          $probeRc = $LASTEXITCODE
+          Pop-Location
+          if ($probeRc -ne 0) { throw "probe build failed ($probeRc)" }
+
+          & $zip a -t7z -m0=lzma2:d64m (Join-Path $t 'p.7z') (Join-Path $src 'probe.txt') (Join-Path $src 'setup.exe') (Join-Path $src 'probe.exe')
           if ($LASTEXITCODE -ne 0) { throw "self-test payload failed" }
 
           $cfgText = ';!@Install@!UTF-8!' + "`r`n" +
                      'Progress="no"' + "`r`n" +
-                     ('RunProgram="{0}\System32\cmd.exe /c (cd & dir /b) > {1}"' -f $env:SystemRoot, $proof) + "`r`n" +
+                     'RunProgram="probe.exe"' + "`r`n" +
                      ';!@InstallEnd@!' + "`r`n"
           [IO.File]::WriteAllText((Join-Path $run 'cfg.txt'), $cfgText, [Text.Encoding]::ASCII)
 
@@ -380,17 +415,21 @@ jobs:
             }
             throw "SFX self-test hung without extracting; tree dumped above"
           }
-          if ($p.ExitCode -ne 0) { throw "SFX self-test exit code $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $proof) { Write-Host "probe output:"; Get-Content $proof | ForEach-Object { Write-Host "  $_" } }
+            throw "SFX self-test exit code $($p.ExitCode)"
+          }
 
           # The stub deletes its temp dir on exit, so the probe wrote its cwd and the file
           # listing to a path outside. That survives and proves extraction + RunProgram.
           for ($i = 0; $i -lt 30 -and -not (Test-Path $proof); $i++) { Start-Sleep -Milliseconds 500 }
           if (-not (Test-Path $proof)) { throw "RunProgram never ran: config ignored or nothing extracted" }
           $body = Get-Content $proof
-          if ($body -notmatch '\\7zS') { throw "not extracted to a 7zS temp dir: $($body -join ' | ')" }
-          if ($body -notmatch 'probe\.txt') { throw "payload file missing from extraction" }
-          if ($body -notmatch 'setup\.exe') { throw "payload exe missing from extraction" }
-          Write-Host "self-test OK, extracted to $(($body | Select-Object -First 1))"
+          if ($body[0] -notmatch '\\7zS') { throw "not extracted to a 7zS temp dir: $($body[0])" }
+          foreach ($e in 'probe.exe','probe.txt','setup.exe') {
+            if (-not ($body -match "^$([regex]::Escape($e))$")) { throw "payload file missing from extraction: $e" }
+          }
+          Write-Host "self-test OK, extracted to $($body[0])"
 
           $h = (Get-FileHash $stub -Algorithm SHA256).Hash
           Write-Host "stub SHA256 $h, $($b.Length) bytes"
