@@ -343,11 +343,21 @@ jobs:
 
           $stub = Join-Path $x '7zSD.sfx'
           if (-not (Test-Path $stub)) { throw "7zSD.sfx not present in the LZMA SDK" }
-          if ((Get-Item $stub).Length -lt 100000) { throw "stub looks truncated" }
 
-          # It must be the config-aware installer stub, not plain 7z.sfx.
-          $ascii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($stub))
-          if (-not $ascii.Contains(';!@Install@!UTF-8!')) { throw "stub does not parse ;!@Install@! configs" }
+          $b = [IO.File]::ReadAllBytes($stub)
+          if ($b.Length -lt 100000) { throw "stub looks truncated" }
+          if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw "stub is not a PE image" }
+          if ($b.Length % 2) { $b = $b[0..($b.Length - 2)] }
+
+          # The marker lives in the stub as a UTF-16LE wide string, so decode both ways.
+          $marker = ';!@Install@!UTF-8'
+          $latin = [Text.Encoding]::Latin1.GetString($b)
+          $wide  = [Text.Encoding]::Unicode.GetString($b)
+          if (-not ($latin.Contains($marker) -or $wide.Contains($marker))) {
+            throw "stub does not parse ;!@Install@! configs"
+          }
+          if (-not $wide.Contains($marker)) { Write-Host "note: marker found in single-byte form only" }
+          Write-Host "stub OK, $($b.Length) bytes"
 
           $h = (Get-FileHash $stub -Algorithm SHA256).Hash
           Write-Host "stub SHA256 $h"
