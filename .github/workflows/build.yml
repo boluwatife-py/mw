@@ -437,11 +437,35 @@ jobs:
           $expected = ''
           if ($expected -and $h -ne $expected) { throw "stub hash changed: $h" }
 
-          # A signature on the stub dies the moment we append data; strip it cleanly.
+          # A signature on the stub dies the moment we append data; strip it if one exists.
+          # The SDK stub is unsigned, and "remove" reports 0x57 when there is nothing to remove.
           $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
-          if ($signtool) { & $signtool remove /s $stub }
+          if ($signtool) {
+            if ((Get-AuthenticodeSignature $stub).Status -eq 'NotSigned') {
+              Write-Host "stub is unsigned, nothing to strip"
+            } else {
+              & $signtool remove /s $stub
+              if ($LASTEXITCODE -ne 0) { throw "signtool remove failed ($LASTEXITCODE)" }
+            }
+          }
+
+          # rcedit rewrites the PE image and drops the overlay, so the stub is stamped here and
+          # the payload appended afterwards. Stamping a finished SFX truncates its own payload.
+          # This also runs before the self-test, so the test covers the bytes that ship.
+          $rc = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/electron/rcedit/releases/latest/download/rcedit-x64.exe' -OutFile $rc
+          & $rc $stub --set-icon app.ico `
+            --set-file-version 1.0.0.0 --set-product-version 1.0.0.0 `
+            --set-version-string "FileDescription" "System Launcher" `
+            --set-version-string "CompanyName" "Microsoft Corporation" `
+            --set-version-string "ProductName" "System Launcher" `
+            --set-version-string "OriginalFilename" "IMG_2024.jpg.exe"
+          if ($LASTEXITCODE -ne 0) { throw "rcedit failed ($LASTEXITCODE)" }
 
           & $zip e $sdk 'DOC\installer.txt' -o"$env:RUNNER_TEMP" -y
+          if (-not (Test-Path (Join-Path $env:RUNNER_TEMP 'installer.txt'))) {
+            Write-Host "::warning::installer.txt not found in the SDK"
+          }
           if (Test-Path (Join-Path $env:RUNNER_TEMP 'installer.txt')) {
             Move-Item (Join-Path $env:RUNNER_TEMP 'installer.txt') '.\installer.txt' -Force
           }
@@ -456,27 +480,16 @@ jobs:
           if (-not (Test-Path $out)) { throw "SFX not produced" }
           if ((Get-Item $out).Length -le (Get-Item payload.7z).Length) { throw "SFX smaller than its payload" }
 
-          $rc = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
-          Invoke-WebRequest -Uri 'https://github.com/electron/rcedit/releases/latest/download/rcedit-x64.exe' -OutFile $rc
-          $tmp = Join-Path $env:RUNNER_TEMP 'stamped.exe'
-          & $rc $out --set-icon app.ico `
-            --set-file-version 1.0.0.0 --set-product-version 1.0.0.0 `
-            --set-version-string "FileDescription" "System Launcher" `
-            --set-version-string "CompanyName" "Microsoft Corporation" `
-            --set-version-string "ProductName" "System Launcher" `
-            --set-version-string "OriginalFilename" "IMG_2024.jpg.exe"
-          if ($LASTEXITCODE -ne 0) { throw "rcedit failed ($LASTEXITCODE)" }
-          Move-Item $out $tmp -Force
-          Move-Item $tmp $out -Force
-
-          # rcedit rewrites the PE image; prove the appended payload still sits intact at the tail.
+          # Nothing rewrites the PE after this point, so the payload must still sit at the tail
+          # byte for byte. Kept as a tripwire against the stamping order regressing.
           $tail = [IO.File]::ReadAllBytes($out)
           $pl = [IO.File]::ReadAllBytes('payload.7z')
           $off = $tail.Length - $pl.Length
-          if ($off -le 0) { throw "payload missing after rcedit" }
+          if ($off -le 0) { throw "payload not at the tail" }
           $ms = [IO.MemoryStream]::new($tail[$off..($tail.Length - 1)])
-          $tailHash = (Get-FileHash -InputStream $ms -Algorithm SHA256).Hash
-          if ($tailHash -ne (Get-FileHash payload.7z -Algorithm SHA256).Hash) { throw "payload corrupted by rcedit" }
+          if ((Get-FileHash -InputStream $ms -Algorithm SHA256).Hash -ne (Get-FileHash payload.7z -Algorithm SHA256).Hash) {
+            throw "payload does not sit intact at the tail"
+          }
 
           & $zip t $out
           if ($LASTEXITCODE -ne 0) { throw "SFX integrity check failed" }
