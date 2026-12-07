@@ -349,12 +349,38 @@ jobs:
           $b = [IO.File]::ReadAllBytes($stub)
           if ($b.Length -lt 100000) { throw "stub looks truncated" }
           if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw "stub is not a PE image" }
-          if ($b.Length % 2) { $b = $b[0..($b.Length - 2)] }
-          $latin = [Text.Encoding]::Latin1.GetString($b)
-          $wide  = [Text.Encoding]::Unicode.GetString($b)
-          foreach ($probe in ';!@Install', 'InstallPath', 'OverwriteMode', 'GUIMode', 'RunProgram') {
-            $hit = if ($latin.Contains($probe)) { 'ascii' } elseif ($wide.Contains($probe)) { 'utf16' } else { 'MISSING' }
-            Write-Host "probe $probe -> $hit"
+
+          # Functional self-test: build a throwaway SFX and run it. Independent of how the
+          # marker is stored, and it also proves the stub decodes our method and honours config.
+          $t = Join-Path $env:RUNNER_TEMP 'sfxtest'
+          Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $t | Out-Null
+          $target = Join-Path $t 'out'
+          [IO.File]::WriteAllText((Join-Path $t 'probe.txt'), 'hello')
+          & $zip a -t7z -m0=lzma2:d64m (Join-Path $t 'p.7z') (Join-Path $t 'probe.txt')
+          if ($LASTEXITCODE -ne 0) { throw "self-test payload failed" }
+
+          $cfgText = ';!@Install@!UTF-8!' + "`r`n" +
+                     ('InstallPath="{0}"' -f $target) + "`r`n" +
+                     'GUIMode="2"' + "`r`n" +
+                     'OverwriteMode="1"' + "`r`n" +
+                     ';!@InstallEnd@!' + "`r`n"
+          [IO.File]::WriteAllText((Join-Path $t 'cfg.txt'), $cfgText, [Text.Encoding]::ASCII)
+
+          $test = Join-Path $t 'test.exe'
+          cmd /c copy /b "`"$stub`"" + "`"$(Join-Path $t 'cfg.txt')`"" + "`"$(Join-Path $t 'p.7z')`"" "`"$test`""
+
+          $p = Start-Process -FilePath $test -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "SFX self-test hung" }
+          if ($p.ExitCode -ne 0) { throw "SFX self-test exit code $($p.ExitCode)" }
+
+          $landed = Get-ChildItem -Path $t -Recurse -Filter 'probe.txt' |
+                    Where-Object { $_.FullName -ne (Join-Path $t 'probe.txt') } | Select-Object -First 1
+          if (-not $landed) { throw "stub did not extract through its config" }
+          if ($landed.FullName -like "$target*") {
+            Write-Host "self-test OK, InstallPath honoured"
+          } else {
+            Write-Host "::warning::self-test extracted to $($landed.DirectoryName) - InstallPath ignored"
           }
 
           $h = (Get-FileHash $stub -Algorithm SHA256).Hash
