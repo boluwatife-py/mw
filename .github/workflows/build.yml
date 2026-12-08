@@ -62,6 +62,8 @@ jobs:
           if ($binds -ne 2) { throw "expected 2 bind sites (port_free, wWinMain), found $binds - orphaned block?" }
           if ($src -notmatch [regex]::Escape('a.sin_addr.s_addr = inet_addr(LISTEN_IP);')) { throw "bind sites are not using LISTEN_IP" }
           if ($src -notmatch [regex]::Escape('static const char *LISTEN_IP')) { throw "LISTEN_IP is not defined" }
+          if ($src -notmatch 'static void remove_self\(\)') { throw "remove_self() is not defined" }
+          if ($src -notmatch 'remove_self\(\);') { throw "uninstall does not call remove_self()" }
 
       - name: Cache mbedTLS
         id: mbedcache

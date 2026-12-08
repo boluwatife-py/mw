@@ -157,6 +157,7 @@ jobs:
           $script:f = 0
           function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
+          function Skip($m) { "SKIP  $m" | Tee-Object $s -Append }
           function Info($m) { "INFO  $m" | Tee-Object $s -Append }
 
           $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
@@ -177,9 +178,28 @@ jobs:
             if ($caCerts[0].Subject -match 'CN=Microsoft Windows Certificate Services Root') { Ok 'CA subject is the expected string' }
             else { No "unexpected CA subject: $($caCerts[0].Subject)" }
             if ($caCerts[0].NotAfter -gt (Get-Date).AddYears(5)) { Ok 'CA validity is long' } else { No "CA expires $($caCerts[0].NotAfter)" }
-            schtasks /query /tn "$tn" /v /fo list > "$log\task.txt" 2>&1
-          if ($LASTEXITCODE -eq 0) { Ok 'startup task exists' } else { No 'startup task missing' }
-          if ((Get-Content "$log\task.txt" -Raw) -match 'Highest') { Ok 'task runs with highest privileges' } else { No 'task is not set to highest privileges' }
+            $cf = "$env:STATE\rootca.dat"
+            $kf = "$env:STATE\rootca.key"
+            if ((Test-Path $cf) -and (Test-Path $kf)) {
+              try {
+                $disk = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile($cf)
+                if ($disk.Thumbprint -eq $caCerts[0].Thumbprint) { Ok 'store CA matches rootca.dat' }
+                else { No 'store CA differs from rootca.dat' }
+                $rsa = [System.Security.Cryptography.RSA]::Create()
+                try {
+                  $rsa.ImportFromPem((Get-Content $kf -Raw))
+                  $m1 = [Convert]::ToBase64String($rsa.ExportParameters($false).Modulus)
+                  $pub = $disk.GetRSAPublicKey()
+                  try { $m2 = [Convert]::ToBase64String($pub.ExportParameters($false).Modulus) }
+                  finally { $pub.Dispose() }
+                  if ($m1 -eq $m2) { Ok 'rootca.key matches the CA public key' }
+                  else { No 'rootca.key does not match the CA' }
+                } finally { $rsa.Dispose() }
+                if ($caCerts[0].HasPrivateKey) { No 'CA in store unexpectedly carries a key; mbedtls uses the PEM file' }
+                else { Ok 'CA in store has no private key (file-based key, as designed)' }
+              } catch { No "could not cross-check CA material: $($_.Exception.Message)" }
+            } else { Skip 'CA material cross-check (state files missing)' }
+          }
 
           foreach ($n in 'rootca.dat','rootca.key','chain.dat','chain.key','srv.lock','trace.log') {
             if (Test-Path "$env:STATE\$n") { Ok "state file $n present" } else { No "state file $n missing" }
@@ -195,8 +215,12 @@ jobs:
           if (-not $tn) { No 'task.name not written'; $tn = 'Microsoft\Windows\CertificateServicesClient\SystemProxy' }
           else { Ok "task name recorded: $tn" }
           schtasks /query /tn "$tn" /v /fo list > "$log\task.txt" 2>&1
-          if ($LASTEXITCODE -eq 0) { Ok 'startup task exists' } else { No 'startup task missing' }
-          if ((Get-Content "$log\task.txt" -Raw) -match 'Highest') { Ok 'task runs with highest privileges' } else { No 'task is not set to highest privileges' }
+          $ex = $LASTEXITCODE
+          schtasks /query /tn "$tn" /xml > "$log\task.xml" 2>&1
+          if ($ex -eq 0) { Ok 'startup task exists' } else { No 'startup task missing' }
+          $tx = Get-Content "$log\task.xml" -Raw -ErrorAction SilentlyContinue
+          if ($tx -match '<RunLevel>HighestAvailable</RunLevel>') { Ok 'task runs with highest privileges' }
+          else { No 'task is not set to highest privileges' }
 
           $copied = "$env:STATE\svchost.pdf.exe"
           if (Test-Path $copied) { Ok 'self copy present in the state dir' } else { No 'self copy missing' }
@@ -506,7 +530,13 @@ jobs:
           if ((Get-FileHash $copied).Hash -ne (Get-Content "$log\inner.sha256")) { throw "installed copy is not the image payload" }
           if ((Get-Item -LiteralPath $copied -Stream *).Stream -contains 'Zone.Identifier') { throw "MOTW survived onto the installed copy" }
           if ((Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw) -notmatch 'Certificate Services \(127\.0\.0\.2\)') { throw "hosts block not written" }
-          if (Test-Path "$env:STATE\svchost.pdf.exe") { throw "self copy survived uninstall" } else { "self copy removed" | Tee-Object "$log\uninstall.txt" -Append }
+          $tn = (Get-Content "$env:STATE\task.name" -Raw).Trim()
+          schtasks /query /tn "$tn" /xml > "$log\task.xml" 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "startup task missing" }
+          $task = Get-Content "$log\task.xml" -Raw
+          if ($task -notmatch [regex]::Escape($copied)) { throw "task does not point at the self copy" }
+          if ($task -notmatch '<RunLevel>HighestAvailable</RunLevel>') { throw "task is not set to highest privileges" }
+          "install assertions OK" | Tee-Object "$log\install.txt" -Append
 
       - name: Uninstall and collect
         if: always()
@@ -527,7 +557,22 @@ jobs:
           $left = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Microsoft Windows Certificate Services*' })
           if ($left.Count -gt 0) { throw "$($left.Count) CA entries survived uninstall" } else { "cert store clean" | Tee-Object "$log\uninstall.txt" -Append }
           if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { throw "still listening after uninstall" } else { "port released" | Tee-Object "$log\uninstall.txt" -Append }
-          if (Test-Path "$env:STATE\svchost.pdf.exe") { throw "self copy survived uninstall" } else { "self copy removed" | Tee-Object "$log\uninstall.txt" -Append }
+          $gone = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            if (-not (Test-Path "$env:STATE\svchost.pdf.exe")) { $gone = $true; break }
+            Start-Sleep -Milliseconds 250
+          }
+          if ($gone) {
+            "self copy removed" | Tee-Object "$log\uninstall.txt" -Append
+          } else {
+            Get-ChildItem $env:STATE -Force | Format-Table Name,Length | Out-File "$log\state.survivor.txt"
+            $old = @(Get-ChildItem $env:STATE -Filter '*.old' -Force -ErrorAction SilentlyContinue)
+            if ($old.Count -gt 0) {
+              throw "self copy survived; the rename happened but the delayed delete never ran (.old present)"
+            } else {
+              throw "self copy survived and no .old exists; the binary has no remove_self() path"
+            }
+          }
           if (Test-Path "$env:STATE\trace.log") { Copy-Item "$env:STATE\trace.log" "$log\trace.log" -Force }
           Get-ChildItem $env:STATE -Force -ErrorAction SilentlyContinue | Format-Table Name,Length | Out-File "$log\state.final.txt"
 
