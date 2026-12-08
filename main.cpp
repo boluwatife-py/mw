@@ -26,7 +26,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "crypt32.lib")
-#pragma comment(lib, "shellapi.lib")
+#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 
 static const char *DOMA = "solflare.com";
