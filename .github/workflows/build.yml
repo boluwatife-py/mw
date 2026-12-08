@@ -275,6 +275,32 @@ jobs:
         run: |
           Remove-Item ".\$env:ISO" -Force -ErrorAction SilentlyContinue
 
+          # IMAPI2FS hands back the image as a COM IStream. PowerShell cannot bind
+          # IStream.Read on a raw __ComObject (IUnknown, no dispatch, two out
+          # params), so declare it with PreserveSig and drive it by hand.
+          if (-not ('IStreamSig' -as [type])) {
+            Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          [ComImport, Guid("0000000C-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          public interface IStreamSig
+          {
+              [PreserveSig] int Read([Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] byte[] pv, int cb, IntPtr pcbRead);
+              [PreserveSig] int Write([MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] byte[] pv, int cb, IntPtr pcbWritten);
+              [PreserveSig] int Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition);
+              [PreserveSig] int SetSize(long libNewSize);
+              [PreserveSig] int CopyTo(IStreamSig pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten);
+              [PreserveSig] int Commit(int grfCommitFlags);
+              [PreserveSig] int Revert();
+              [PreserveSig] int LockRegion(long libOffset, long cb, int dwLockType);
+              [PreserveSig] int UnlockRegion(long libOffset, long cb, int dwLockType);
+              [PreserveSig] int Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag);
+              [PreserveSig] int Clone(out IStreamSig ppstm);
+          }
+          '@
+          }
+
           # IMAPI2FS rather than oscdimg: no ADK install, no download, part of the OS.
           # ISO9660 + Joliet so the long payload name survives.
           $stage = Join-Path $env:RUNNER_TEMP 'isostage'
@@ -282,22 +308,47 @@ jobs:
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Move-Item ".\$env:PAYLOAD" $stage -Force
 
-          $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
-          $fsi.FileSystemsToCreate = 3
-          $fsi.VolumeName = 'OREL_INVOICE'
-          $fsi.Root.AddTree($stage, $false)
-          $res = $fsi.CreateResultImage()
-          $rs = $res.ImageStream
+          $fsi = $null; $res = $null; $rs = $null; $fs = $null
           $dst = Join-Path $PWD $env:ISO
-          $fs = [IO.File]::Create($dst)
           try {
-            $buf = New-Object byte[] 2048
-            while (($n = $rs.Read($buf, 2048)) -gt 0) { $fs.Write($buf, 0, $n) }
+            $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+            $fsi.FileSystemsToCreate = 3          # FsiFileSystemISO9660 | FsiFileSystemJoliet
+            $fsi.VolumeName = 'OREL_INVOICE'
+            $fsi.Root.AddTree($stage, $false)
+            $res = $fsi.CreateResultImage()
+
+            $rs = $res.ImageStream -as [IStreamSig]
+            if (-not $rs) { throw "ImageStream did not expose IStream" }
+
+            $fs = [IO.File]::Create($dst)
+            $buf = New-Object byte[] 65536
+            $got = [Runtime.InteropServices.Marshal]::AllocHGlobal(4)
+            try {
+              while ($true) {
+                [Runtime.InteropServices.Marshal]::WriteInt32($got, 0)
+                $hr = $rs.Read($buf, $buf.Length, $got)
+                if ($hr -lt 0) { throw ("IStream.Read failed, HRESULT 0x{0:X8}" -f $hr) }
+                $n = [Runtime.InteropServices.Marshal]::ReadInt32($got)
+                if ($n -le 0) { break }
+                $fs.Write($buf, 0, $n)
+              }
+            } finally {
+              [Runtime.InteropServices.Marshal]::FreeHGlobal($got)
+            }
           } finally {
-            $fs.Close()
-            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fsi)
+            if ($fs) { $fs.Close() }
+            if ($rs) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($rs) }
+            if ($res) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($res) }
+            if ($fsi) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fsi) }
+            # the release bundle uploads the payload from the repo root
+            $back = Join-Path $stage $env:PAYLOAD
+            if (Test-Path $back) { Copy-Item $back ".\$env:PAYLOAD" -Force }
           }
           if (-not (Test-Path $dst)) { throw "ISO not produced" }
+          if ((Get-Item $dst).Length % 2048 -ne 0) { throw "ISO size is not a multiple of the 2048-byte sector" }
+          if ((Get-FileHash ".\$env:PAYLOAD").Hash -ne (Get-FileHash .\SystemLauncher.exe).Hash) {
+            throw "restored payload does not match the build output"
+          }
           Write-Host "ISO built, $((Get-Item $dst).Length) bytes"
 
       - name: Verify the ISO
@@ -308,10 +359,15 @@ jobs:
           $img = $null
           try {
             $img = Mount-DiskImage -ImagePath $full -PassThru
-            $vol = $img | Get-Volume
+            $vol = $null
+            for ($i = 0; $i -lt 40; $i++) {
+              $vol = Get-DiskImage -ImagePath $full | Get-Volume | Select-Object -First 1
+              if ($vol -and $vol.DriveLetter) { break }
+              Start-Sleep -Milliseconds 250
+            }
             if (-not $vol -or -not $vol.DriveLetter) { throw "mounted image has no drive letter" }
             $d = "$($vol.DriveLetter):"
-            Write-Host "mounted at $d, label '$($vol.FileSystemLabel)'"
+            Write-Host "mounted at $d, label '$($vol.FileSystemLabel)', fs '$($vol.FileSystem)'"
             if ($vol.FileSystemLabel -ne 'OREL_INVOICE') { throw "unexpected volume label '$($vol.FileSystemLabel)'" }
 
             $names = @(Get-ChildItem -LiteralPath $d -Force | ForEach-Object { $_.Name })
