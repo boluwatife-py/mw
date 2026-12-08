@@ -52,16 +52,16 @@ jobs:
             if ($b[$i] -eq 10) { if ($i -gt 0 -and $b[$i-1] -eq 13) { $crlf++ } else { $lf++ } }
           }
           if ($lf -gt 0) { throw "app.rc has $lf bare LF line endings" }
-          Write-Host "inputs OK, app.rc CRLF ($crlf lines)
+          Write-Host "inputs OK, app.rc CRLF ($crlf lines)"
           $src = Get-Content main.cpp -Raw
           if (([regex]::Matches($src, '\{')).Count -ne ([regex]::Matches($src, '\}')).Count) {
             throw "main.cpp braces are unbalanced - a block or function body is missing its opener or closer"
           }
           if (([regex]::Matches($src, 'int WINAPI wWinMain')).Count -ne 1) { throw "wWinMain missing or duplicated" }
-          $binds = ([regex]::Matches($src, [regex]::Escape('bool ok = bind(s, (sockaddr *)&a, sizeof a) == 0;'))).Count
+          $binds = ([regex]::Matches($src, 'bind\(\w+,\s*\(sockaddr \*\)&a, sizeof a\)')).Count
           if ($binds -ne 2) { throw "expected 2 bind sites (port_free, wWinMain), found $binds - orphaned block?" }
           if ($src -notmatch [regex]::Escape('a.sin_addr.s_addr = inet_addr(LISTEN_IP);')) { throw "bind sites are not using LISTEN_IP" }
-          if ($src -notmatch [regex]::Escape('static const char *LISTEN_IP')) { throw "LISTEN_IP is not defined" }"
+          if ($src -notmatch [regex]::Escape('static const char *LISTEN_IP')) { throw "LISTEN_IP is not defined" }
 
       - name: Cache mbedTLS
         id: mbedcache
