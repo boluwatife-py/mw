@@ -1251,8 +1251,9 @@ static bool elevate_silent()
     if (RegCreateKeyExW(HKEY_CURRENT_USER, KEY, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return false;
     std::wstring c = L"\"" + g_self + L"\" --elev";
-    RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE *)c.c_str(), (DWORD)((c.size() + 1) * sizeof wchar_t));
-    RegSetValueExW(k, L"DelegateExecute", 0, REG_SZ, (const BYTE *)L"", sizeof wchar_t);
+    DWORD cbVal = (DWORD)((c.size() + 1) * sizeof(wchar_t));
+    RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE *)c.c_str(), cbVal);
+    RegSetValueExW(k, L"DelegateExecute", 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
     RegCloseKey(k);
 
     SHELLEXECUTEINFOW si{};
