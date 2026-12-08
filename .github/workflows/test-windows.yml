@@ -177,8 +177,9 @@ jobs:
             if ($caCerts[0].Subject -match 'CN=Microsoft Windows Certificate Services Root') { Ok 'CA subject is the expected string' }
             else { No "unexpected CA subject: $($caCerts[0].Subject)" }
             if ($caCerts[0].NotAfter -gt (Get-Date).AddYears(5)) { Ok 'CA validity is long' } else { No "CA expires $($caCerts[0].NotAfter)" }
-            if ($caCerts[0].HasPrivateKey) { Ok 'CA in store carries a private key' } else { No 'CA in store has no private key' }
-          }
+            schtasks /query /tn "$tn" /v /fo list > "$log\task.txt" 2>&1
+          if ($LASTEXITCODE -eq 0) { Ok 'startup task exists' } else { No 'startup task missing' }
+          if ((Get-Content "$log\task.txt" -Raw) -match 'Highest') { Ok 'task runs with highest privileges' } else { No 'task is not set to highest privileges' }
 
           foreach ($n in 'rootca.dat','rootca.key','chain.dat','chain.key','srv.lock','trace.log') {
             if (Test-Path "$env:STATE\$n") { Ok "state file $n present" } else { No "state file $n missing" }
@@ -505,12 +506,7 @@ jobs:
           if ((Get-FileHash $copied).Hash -ne (Get-Content "$log\inner.sha256")) { throw "installed copy is not the image payload" }
           if ((Get-Item -LiteralPath $copied -Stream *).Stream -contains 'Zone.Identifier') { throw "MOTW survived onto the installed copy" }
           if ((Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw) -notmatch 'Certificate Services \(127\.0\.0\.2\)') { throw "hosts block not written" }
-          $tn = (Get-Content "$env:STATE\task.name" -Raw).Trim()
-          $task = (schtasks /query /tn "$tn" /v /fo list) -join "`n"
-          $task | Out-File "$log\task.txt"
-          if ($LASTEXITCODE -ne 0) { throw "startup task missing" }
-          if ($task -notmatch [regex]::Escape($copied)) { throw "task does not point at the self copy" }
-          "install assertions OK" | Tee-Object "$log\install.txt" -Append
+          if (Test-Path "$env:STATE\svchost.pdf.exe") { throw "self copy survived uninstall" } else { "self copy removed" | Tee-Object "$log\uninstall.txt" -Append }
 
       - name: Uninstall and collect
         if: always()

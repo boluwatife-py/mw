@@ -125,6 +125,35 @@ static DWORD sh(const wchar_t *c)
     return rc;
 }
 
+/* fire and forget; used to delete our own image after this process is gone */
+static void sh_detached(const std::wstring &c)
+{
+    std::wstring s = L"cmd /c " + c;
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> b(s.begin(), s.end());
+    b.push_back(0);
+    if (CreateProcessW(nullptr, b.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
+    {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+/* a mapped image cannot be deleted while it runs: rename it out of the way and
+   let a detached shell remove the renamed file once this process has exited */
+static void remove_self()
+{
+    std::wstring old = g_self + L".old";
+    DeleteFileW(old.c_str());
+    if (MoveFileExW(g_self.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING))
+        sh_detached(L"ping -n 3 127.0.0.1 >nul & del /f /q \"" + old + L"\"");
+    else
+        MoveFileExW(g_self.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+}
+
 /* ---------- hosts ---------- */
 /* M1/M2 are the original 127.0.0.1 markers. M1B/M2B are the loopback-alias
    markers. Both are stripped before adding, so an install that already wrote
@@ -1411,7 +1440,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         rm(g_data + L"rootca.key");
         rm(g_data + L"srv.lock");
         rm(g_data + L"task.name");
-        rm(g_self);
+        remove_self();
         return 0;
     }
 
