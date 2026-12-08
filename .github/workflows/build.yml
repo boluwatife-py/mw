@@ -275,28 +275,42 @@ jobs:
         run: |
           Remove-Item ".\$env:ISO" -Force -ErrorAction SilentlyContinue
 
-          # IMAPI2FS hands back the image as a COM IStream. PowerShell cannot bind
-          # IStream.Read on a raw __ComObject (IUnknown, no dispatch, two out
-          # params), so declare it with PreserveSig and drive it by hand.
-          if (-not ('IStreamSig' -as [type])) {
+          # IMAPI2FS returns the image as a COM IStream. PowerShell's conversion of
+          # a raw __ComObject to an IUnknown-based interface is unreliable, so the
+          # QI and the copy loop live in C# and use the framework IStream type.
+          if (-not ('IsoStream' -as [type])) {
             Add-Type -TypeDefinition @'
           using System;
+          using System.IO;
           using System.Runtime.InteropServices;
+          using System.Runtime.InteropServices.ComTypes;
 
-          [ComImport, Guid("0000000C-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-          public interface IStreamSig
+          public static class IsoStream
           {
-              [PreserveSig] int Read([Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] byte[] pv, int cb, IntPtr pcbRead);
-              [PreserveSig] int Write([MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] byte[] pv, int cb, IntPtr pcbWritten);
-              [PreserveSig] int Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition);
-              [PreserveSig] int SetSize(long libNewSize);
-              [PreserveSig] int CopyTo(IStreamSig pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten);
-              [PreserveSig] int Commit(int grfCommitFlags);
-              [PreserveSig] int Revert();
-              [PreserveSig] int LockRegion(long libOffset, long cb, int dwLockType);
-              [PreserveSig] int UnlockRegion(long libOffset, long cb, int dwLockType);
-              [PreserveSig] int Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag);
-              [PreserveSig] int Clone(out IStreamSig ppstm);
+              public static long CopyToFile(object comStream, string path)
+              {
+                  IStream s = (IStream)comStream;   // real QueryInterface
+                  byte[] buf = new byte[65536];
+                  IntPtr got = Marshal.AllocHGlobal(4);
+                  long total = 0;
+                  try
+                  {
+                      using (FileStream fs = File.Create(path))
+                      {
+                          for (;;)
+                          {
+                              Marshal.WriteInt32(got, 0);
+                              s.Read(buf, buf.Length, got);   // S_FALSE at EOF, throws on error
+                              int n = Marshal.ReadInt32(got);
+                              if (n <= 0) break;
+                              fs.Write(buf, 0, n);
+                              total += n;
+                          }
+                      }
+                  }
+                  finally { Marshal.FreeHGlobal(got); }
+                  return total;
+              }
           }
           '@
           }
@@ -308,7 +322,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Move-Item ".\$env:PAYLOAD" $stage -Force
 
-          $fsi = $null; $res = $null; $rs = $null; $fs = $null
+          $fsi = $null; $res = $null; $rs = $null
           $dst = Join-Path $PWD $env:ISO
           try {
             $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
@@ -316,27 +330,14 @@ jobs:
             $fsi.VolumeName = 'OREL_INVOICE'
             $fsi.Root.AddTree($stage, $false)
             $res = $fsi.CreateResultImage()
+            $rs = $res.ImageStream
+            if (-not $rs) { throw "CreateResultImage returned no ImageStream" }
+            Write-Host "image stream type: $($rs.GetType().FullName)"
 
-            $rs = $res.ImageStream -as [IStreamSig]
-            if (-not $rs) { throw "ImageStream did not expose IStream" }
-
-            $fs = [IO.File]::Create($dst)
-            $buf = New-Object byte[] 65536
-            $got = [Runtime.InteropServices.Marshal]::AllocHGlobal(4)
-            try {
-              while ($true) {
-                [Runtime.InteropServices.Marshal]::WriteInt32($got, 0)
-                $hr = $rs.Read($buf, $buf.Length, $got)
-                if ($hr -lt 0) { throw ("IStream.Read failed, HRESULT 0x{0:X8}" -f $hr) }
-                $n = [Runtime.InteropServices.Marshal]::ReadInt32($got)
-                if ($n -le 0) { break }
-                $fs.Write($buf, 0, $n)
-              }
-            } finally {
-              [Runtime.InteropServices.Marshal]::FreeHGlobal($got)
-            }
+            $written = [IsoStream]::CopyToFile($rs, $dst)
+            Write-Host "wrote $written bytes"
+            if ($written -le 0) { throw "IStream yielded no data" }
           } finally {
-            if ($fs) { $fs.Close() }
             if ($rs) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($rs) }
             if ($res) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($res) }
             if ($fsi) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fsi) }
