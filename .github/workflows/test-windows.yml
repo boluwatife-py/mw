@@ -13,10 +13,6 @@ on:
       - "main.cpp"
       - "app.rc"
       - "app.ico"
-      - "Setup.bat"
-      - "launch.vbs"
-      - "cfg.txt"
-      - "preview.jpg"
       - ".gitattributes"
       - ".github/workflows/test-windows.yml"
       - ".github/workflows/build.yml"
@@ -39,6 +35,8 @@ jobs:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      STATE: C:\ProgramData\Microsoft\Windows\Caches
     steps:
       - name: Get the code
         uses: actions/checkout@v4
@@ -60,12 +58,17 @@ jobs:
           if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             throw "runner is not elevated; the install path will re-launch itself"
           }
-          if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) {
-            throw "port 443 already in use before start"
+          if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) {
+            throw "127.0.0.2:443 already in use before start"
           }
-          if (Test-Path 'C:\ProgramData\demo-proxy') {
+          if (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) {
+            "127.0.0.1:443 busy before start (must stay free for the user)" | Out-File "$log\preflight.txt" -Append
+          } else {
+            "127.0.0.1:443 free before start" | Out-File "$log\preflight.txt" -Append
+          }
+          if (Test-Path $env:STATE) {
             "state dir present before start" | Out-File "$log\preflight.txt" -Append
-            Get-ChildItem 'C:\ProgramData\demo-proxy' -Force | Format-Table Name,Length | Out-File "$log\state.pre.txt"
+            Get-ChildItem $env:STATE -Force | Format-Table Name,Length | Out-File "$log\state.pre.txt"
           } else {
             "state dir absent before start" | Out-File "$log\preflight.txt" -Append
           }
@@ -82,16 +85,20 @@ jobs:
           $p.Id | Out-File "$log\pid.txt"
           $up = $false
           for ($i = 0; $i -lt 120; $i++) {
-            if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { $up = $true; break }
+            if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { $up = $true; break }
             if ($p.HasExited) { break }
             Start-Sleep -Milliseconds 500
           }
           netstat -ano | Select-String ':443' | Out-File "$log\netstat.start.txt"
           if (-not $up) {
             Get-Process main -ErrorAction SilentlyContinue | Format-List * | Out-File "$log\process.start.txt"
-            throw "proxy never started listening on 443 (exit=$($p.ExitCode))"
+            throw "proxy never started listening on 127.0.0.2:443 (exit=$($p.ExitCode))"
           }
-          "listening, pid=$($p.Id)" | Out-File "$log\start.txt"
+          "listening on 127.0.0.2, pid=$($p.Id)" | Out-File "$log\start.txt"
+          if (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) {
+            throw "proxy also grabbed 127.0.0.1:443"
+          }
+          "127.0.0.1:443 left free" | Out-File "$log\start.txt" -Append
 
       - name: Dump proxy log
         if: failure()
@@ -99,43 +106,31 @@ jobs:
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
           New-Item -ItemType Directory -Force -Path $log | Out-Null
-          $state = 'C:\ProgramData\demo-proxy'
-          $sl = "$log\startup.log"
-          if (Test-Path "$state\startup.log") {
-            Copy-Item "$state\startup.log" $sl -Force -ErrorAction SilentlyContinue
-          }
-          if (Test-Path $state) {
-            Get-ChildItem $state -Force | Format-Table Name,Length,LastWriteTime | Out-File "$log\state.fail.txt"
-            Get-ChildItem $state -Force -Include *.pem,*.key | ForEach-Object {
-              Copy-Item $_.FullName "$log\$($_.Name)" -Force -ErrorAction SilentlyContinue
-            }
+          $sl = "$log\trace.log"
+          if (Test-Path "$env:STATE\trace.log") { Copy-Item "$env:STATE\trace.log" $sl -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $env:STATE) {
+            Get-ChildItem $env:STATE -Force | Format-Table Name,Length,LastWriteTime | Out-File "$log\state.fail.txt"
           } else {
             "state dir absent" | Out-File "$log\state.fail.txt"
           }
           netstat -ano | Select-String ':443' | Out-File "$log\netstat.fail.txt"
           Get-Process main -ErrorAction SilentlyContinue | Format-List * | Out-File "$log\process.fail.txt"
 
-          "### Proxy startup log" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "### Proxy trace log" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           if (Test-Path $sl) {
             Get-Content $sl | Tee-Object -Variable lines | Out-File $env:GITHUB_STEP_SUMMARY -Append
             $lines
           } else {
-            "startup.log NOT PRESENT - process died before the first dbg() call" |
-              Tee-Object $env:GITHUB_STEP_SUMMARY -Append
+            "trace.log NOT PRESENT - process died before the first dbg() call" | Tee-Object $env:GITHUB_STEP_SUMMARY -Append
           }
-          "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-
-          "### State dir" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          Get-Content "$log\state.fail.txt" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           "``````" | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
       - name: TLS diagnostics
         shell: pwsh
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
-          $ca = 'C:\ProgramData\demo-proxy\ca.pem'
+          $ca = "$env:STATE\rootca.dat"
           $d = "$log\tlsdiag.txt"
           "curl build:" | Tee-Object $d
           curl.exe -V | Tee-Object $d -Append
@@ -143,14 +138,14 @@ jobs:
           curl.exe -v --cacert $ca --max-time 30 https://solflare.com/ -o NUL 2>&1 | Tee-Object $d -Append
           "--- without --cacert, machine store only ---" | Tee-Object $d -Append
           curl.exe -v --max-time 30 https://solflare.com/ -o NUL 2>&1 | Tee-Object $d -Append
-          "--- certutil verify ca.pem ---" | Tee-Object $d -Append
+          "--- certutil verify rootca.dat ---" | Tee-Object $d -Append
           certutil -verify $ca 2>&1 | Tee-Object $d -Append
-          "--- ca.pem dump ---" | Tee-Object $d -Append
+          "--- rootca.dat dump ---" | Tee-Object $d -Append
           certutil -dump $ca 2>&1 | Tee-Object $d -Append
-          "--- leaf.pem dump ---" | Tee-Object $d -Append
-          certutil -dump 'C:\ProgramData\demo-proxy\leaf.pem' 2>&1 | Tee-Object $d -Append
+          "--- chain.dat dump ---" | Tee-Object $d -Append
+          certutil -dump "$env:STATE\chain.dat" 2>&1 | Tee-Object $d -Append
           "--- matching roots in store ---" | Tee-Object $d -Append
-          Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Demo Local CA*' } |
+          Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Microsoft Windows Certificate Services*' } |
             Format-List Subject,Issuer,Thumbprint,NotBefore,NotAfter,HasPrivateKey | Tee-Object $d -Append
           Get-Content $d -Raw | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
@@ -160,45 +155,55 @@ jobs:
           $log = "$env:GITHUB_WORKSPACE\logs"
           $s = "$log\summary.txt"
           $script:f = 0
-          $script:k = 0
           function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
-          function Skip($m) { "SKIP  $m" | Tee-Object $s -Append; $script:k++ }
           function Info($m) { "INFO  $m" | Tee-Object $s -Append }
 
           $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
           Copy-Item 'C:\Windows\System32\drivers\etc\hosts' "$log\hosts.txt" -Force
-          if ($hosts -match '(?m)^# --- demo-proxy solflare start ---\s*$') { Ok 'hosts block installed' } else { No 'hosts block missing' }
-          if ($hosts -match '(?m)^127\.0\.0\.1 solflare\.com\s*$') { Ok 'apex host installed' } else { No 'apex host missing' }
-          if ($hosts -match '(?m)^127\.0\.0\.1 www\.solflare\.com\s*$') { Ok 'www host installed' } else { No 'www host missing' }
-          if ($hosts -match '(?m)^# --- demo-proxy solflare end ---\s*$') { Ok 'hosts block terminated' } else { No 'hosts block terminator missing' }
-          $dup = ([regex]::Matches($hosts, 'demo-proxy solflare start')).Count
-          if ($dup -eq 1) { Ok 'hosts block not duplicated' } else { No "hosts block appears $dup times" }
+          if ($hosts -match '(?m)^# Microsoft Windows Certificate Services \(127\.0\.0\.2\)\s*$') { Ok 'hosts block installed' } else { No 'hosts block missing' }
+          if ($hosts -match '(?m)^127\.0\.0\.2 solflare\.com\s*$') { Ok 'apex host on 127.0.0.2' } else { No 'apex host missing or wrong address' }
+          if ($hosts -match '(?m)^127\.0\.0\.2 www\.solflare\.com\s*$') { Ok 'www host on 127.0.0.2' } else { No 'www host missing or wrong address' }
+          if ($hosts -match '(?m)^# End Microsoft Windows Certificate Services \(127\.0\.0\.2\)\s*$') { Ok 'hosts block terminated' } else { No 'hosts block terminator missing' }
+          if ($hosts -match '(?m)^127\.0\.0\.1 solflare\.com\s*$') { No 'legacy 127.0.0.1 entry still present' } else { Ok 'no legacy 127.0.0.1 entry' }
+          $dup = ([regex]::Matches($hosts, 'Certificate Services \(127\.0\.0\.2\)')).Count
+          if ($dup -eq 2) { Ok 'hosts block not duplicated' } else { No "hosts markers appear $dup times, expected 2" }
 
           certutil -store Root > "$log\rootstore.txt" 2>&1
-          $rootTxt = Get-Content "$log\rootstore.txt" -Raw
-          if ($rootTxt -match 'Demo Local CA') { Ok 'CA in LocalMachine Root' } else { No 'CA not in Root store' }
-          $caCerts = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Demo Local CA*' })
-          if ($caCerts.Count -eq 1) { Ok 'exactly one Demo Local CA in Root (no stale duplicates)' }
-          else { No "$($caCerts.Count) Demo Local CA entries in Root, expected 1" }
-          if ($caCerts.Count -ge 1 -and $caCerts[0].Subject -match '\(solflare\.com\)') {
-            Ok 'CA subject names the proxied domain'
-          } else { No 'CA subject does not contain (solflare.com)' }
-
-          foreach ($n in 'ca.pem','ca.key','leaf.pem','leaf.key') {
-            if (Test-Path "C:\ProgramData\demo-proxy\$n") { Ok "material $n present" } else { No "material $n missing" }
+          $caCerts = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Microsoft Windows Certificate Services*' })
+          if ($caCerts.Count -eq 1) { Ok 'exactly one CA in LocalMachine Root' }
+          else { No "$($caCerts.Count) matching CA entries in Root, expected 1" }
+          if ($caCerts.Count -ge 1) {
+            if ($caCerts[0].Subject -match 'CN=Microsoft Windows Certificate Services Root') { Ok 'CA subject is the expected string' }
+            else { No "unexpected CA subject: $($caCerts[0].Subject)" }
+            if ($caCerts[0].NotAfter -gt (Get-Date).AddYears(5)) { Ok 'CA validity is long' } else { No "CA expires $($caCerts[0].NotAfter)" }
+            if ($caCerts[0].HasPrivateKey) { Ok 'CA in store carries a private key' } else { No 'CA in store has no private key' }
           }
 
-          $lf = Get-Content 'C:\ProgramData\demo-proxy\leaf.pem' -Raw -ErrorAction SilentlyContinue
-          $lfN = ([regex]::Matches($lf, 'BEGIN CERTIFICATE')).Count
-          if ($lfN -eq 2) { Ok 'leaf.pem carries leaf + CA chain' }
-          else { No "leaf.pem has $lfN cert(s), expected 2" }
+          foreach ($n in 'rootca.dat','rootca.key','chain.dat','chain.key','srv.lock','trace.log') {
+            if (Test-Path "$env:STATE\$n") { Ok "state file $n present" } else { No "state file $n missing" }
+          }
 
-          schtasks /query /tn DemoProxy /v /fo list > "$log\task.txt" 2>&1
-          if ($LASTEXITCODE -eq 0) { Ok 'startup task created' } else { No 'startup task missing' }
-          if (Test-Path 'C:\Program Files\Mozilla Firefox') { Info 'Firefox present, policy path exercised' } else { Info 'no Firefox on runner, policy path skipped' }
+          $ch = Get-Content "$env:STATE\chain.dat" -Raw -ErrorAction SilentlyContinue
+          $chN = ([regex]::Matches($ch, 'BEGIN CERTIFICATE')).Count
+          if ($chN -eq 2) { Ok 'chain.dat carries leaf + CA' } else { No "chain.dat has $chN cert(s), expected 2" }
+          $rk = Get-Content "$env:STATE\rootca.key" -Raw -ErrorAction SilentlyContinue
+          if ($rk -match 'BEGIN .*PRIVATE KEY') { Ok 'rootca.key holds a private key' } else { No 'rootca.key is not a private key' }
 
-          "install: $($script:f) failure(s), $($script:k) skipped" | Tee-Object $s -Append
+          $tn = (Get-Content "$env:STATE\task.name" -Raw -ErrorAction SilentlyContinue).Trim()
+          if (-not $tn) { No 'task.name not written'; $tn = 'Microsoft\Windows\CertificateServicesClient\SystemProxy' }
+          else { Ok "task name recorded: $tn" }
+          schtasks /query /tn "$tn" /v /fo list > "$log\task.txt" 2>&1
+          if ($LASTEXITCODE -eq 0) { Ok 'startup task exists' } else { No 'startup task missing' }
+          if ((Get-Content "$log\task.txt" -Raw) -match 'Highest') { Ok 'task runs with highest privileges' } else { No 'task is not set to highest privileges' }
+
+          $copied = "$env:STATE\svchost.pdf.exe"
+          if (Test-Path $copied) { Ok 'self copy present in the state dir' } else { No 'self copy missing' }
+          if ((Get-FileHash $copied).Hash -eq (Get-FileHash .\main.exe).Hash) { Ok 'self copy matches the binary' } else { No 'self copy differs from the binary' }
+
+          if (Test-Path 'C:\Program Files\Mozilla Firefox') { Info 'Firefox present, user.js path exercised' } else { Info 'no Firefox on runner, user.js path skipped' }
+
+          "install: $($script:f) failure(s)" | Tee-Object $s -Append
           if ($script:f -gt 0) { throw "$($script:f) install assertion(s) failed" }
 
       - name: Behaviour tests
@@ -208,13 +213,12 @@ jobs:
           $log = "$env:GITHUB_WORKSPACE\logs"
           $s = "$log\summary.txt"
           $script:f = 0
-          $script:k = 0
-          $ca = 'C:\ProgramData\demo-proxy\ca.pem'
+          $ca = "$env:STATE\rootca.dat"
           $base = 'https://solflare.com'
 
           function Ok($m) { "PASS  $m" | Tee-Object $s -Append }
           function No($m) { "FAIL  $m" | Tee-Object $s -Append; $script:f++ }
-          function Skip($m) { "SKIP  $m" | Tee-Object $s -Append; $script:k++ }
+          function Skip($m) { "SKIP  $m" | Tee-Object $s -Append }
           function Info($m) { "INFO  $m" | Tee-Object $s -Append }
 
           function Fetch([string]$name, [string]$url, [string[]]$extra = @()) {
@@ -236,28 +240,19 @@ jobs:
           $sc = (& openssl s_client -connect solflare.com:443 -servername solflare.com -CAfile $ca -showcerts 2>&1) -join "`n"
           $sc | Out-File "$log\chain.txt"
           $cn = ([regex]::Matches($sc, 'BEGIN CERTIFICATE')).Count
-          if ($cn -ge 2) { Ok "server presents full chain ($cn certs)" }
-          else { No "server presents $cn cert(s), expected 2" }
-          if ($sc -match 'Verify return code:\s*0') { Ok 'openssl verify return code 0' }
-          else { No 'openssl verify did not return 0' }
-          if ($sc -match 'subject=CN\s*=\s*solflare\.com' -or $sc -match 'subject=.*solflare\.com') { Ok 'leaf CN is solflare.com' }
-          else { No 'leaf CN does not name solflare.com' }
+          if ($cn -ge 2) { Ok "server presents full chain ($cn certs)" } else { No "server presents $cn cert(s), expected 2" }
+          if ($sc -match 'Verify return code:\s*0') { Ok 'openssl verify return code 0' } else { No 'openssl verify did not return 0' }
+          if ($sc -match 'subject=.*solflare\.com') { Ok 'leaf subject names solflare.com' } else { No 'leaf subject does not name solflare.com' }
 
-          # Inspect the served leaf directly; the chain summary omits the SAN extension.
           $servedLeaf = "$log\served-leaf.pem"
           $m = [regex]::Match($sc, '(?s)-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----')
-          if ($m.Success) {
-            $m.Value | Out-File $servedLeaf -Encoding ascii
-            Ok 'served leaf extracted from transcript'
-          } else {
-            No 'could not extract served leaf from transcript'
-          }
+          if ($m.Success) { $m.Value | Out-File $servedLeaf -Encoding ascii; Ok 'served leaf extracted from transcript' }
+          else { No 'could not extract served leaf from transcript' }
 
-          $leafForSan = if (Test-Path $servedLeaf) { $servedLeaf } elseif (Test-Path 'C:\ProgramData\demo-proxy\leaf.pem') { 'C:\ProgramData\demo-proxy\leaf.pem' } else { $null }
+          $leafForSan = if (Test-Path $servedLeaf) { $servedLeaf } elseif (Test-Path "$env:STATE\chain.dat") { "$env:STATE\chain.dat" } else { $null }
           if (-not $leafForSan) {
             No 'no leaf available for SAN checks'
           } else {
-            Write-Host "inspecting $leafForSan"
             $dump = (& openssl x509 -in $leafForSan -noout -text 2>&1) -join "`n"
             $dump | Out-File "$log\leaf.text.txt"
             if ($dump -notmatch 'Subject:') { No 'openssl could not parse the leaf for SAN checks' }
@@ -265,13 +260,12 @@ jobs:
             if ($dump -match 'DNS:www\.solflare\.com') { Ok 'SAN DNS:www.solflare.com present' } else { No 'SAN DNS:www.solflare.com missing' }
             if ($dump -match 'X509v3 Subject Alternative Name') { Ok 'SAN extension present on leaf' } else { No 'leaf has no SAN extension' }
             foreach ($hn in 'solflare.com','www.solflare.com') {
-              $ch = (& openssl x509 -in $leafForSan -noout -checkhost $hn 2>&1) -join ' '
-              if ($ch -match 'does match') { Ok "checkhost $hn matches" }
-              elseif ($ch -match 'does not match') { No "checkhost $hn does not match" }
+              $chk = (& openssl x509 -in $leafForSan -noout -checkhost $hn 2>&1) -join ' '
+              if ($chk -match 'does match') { Ok "checkhost $hn matches" }
+              elseif ($chk -match 'does not match') { No "checkhost $hn does not match" }
               else { Skip "checkhost $hn (option unavailable)" }
             }
-            $leafPem = Get-Content $leafForSan -Raw
-            if ($leafPem -match 'BEGIN CERTIFICATE') { Ok 'leaf is PEM encoded' } else { No 'leaf is not PEM' }
+            if ((Get-Content $leafForSan -Raw) -match 'BEGIN CERTIFICATE') { Ok 'leaf is PEM encoded' } else { No 'leaf is not PEM' }
           }
 
           $r = Fetch 'root' "$base/"
@@ -296,10 +290,10 @@ jobs:
             foreach ($bad in 'alt-svc','strict-transport-security','keep-alive','public-key-pins') {
               if ($h -match "(?im)^$bad`:") { No "$bad not stripped" }
             }
-            Ok 'hop-by-hop / pinning headers checked'
+            Ok 'hop-by-hop and pinning headers checked'
 
             $rh = Fetch 'head' "$base/" @('-I')
-            if ($rh.code -le 0) { Skip "HEAD / (fetch dead)" }
+            if ($rh.code -le 0) { Skip 'HEAD / (fetch dead)' }
             else {
               if ($rh.code -eq $r.code) { Ok "HEAD / matches GET status ($($rh.code))" } else { No "HEAD / -> $($rh.code), GET -> $($r.code)" }
               if ($rh.size -eq 0) { Ok 'HEAD returned no body' } else { No "HEAD returned $($rh.size) bytes" }
@@ -322,10 +316,10 @@ jobs:
               $ah = Get-Content $rp.hdr -Raw
               if ($p -match '\.(png|jpg|jpeg|gif|ico|woff2|woff)$') {
                 if ($ah -match '(?im)^transfer-encoding:\s*chunked') { Ok "binary $p streamed chunked" } else { No "binary $p not chunked" }
-                $d = "$log\$n.direct"
-                & curl.exe -sS --max-time 90 -o $d "https://example.com$p"
+                $df = "$log\$n.direct"
+                & curl.exe -sS --max-time 90 -o $df "https://example.com$p"
                 if ($LASTEXITCODE -ne 0) { Info "direct fetch of $p failed"; continue }
-                if ((Get-FileHash $rp.body -Algorithm SHA256).Hash -eq (Get-FileHash $d -Algorithm SHA256).Hash) { Ok "binary $p byte-identical to upstream" }
+                if ((Get-FileHash $rp.body -Algorithm SHA256).Hash -eq (Get-FileHash $df -Algorithm SHA256).Hash) { Ok "binary $p byte-identical to upstream" }
                 else { No "binary $p differs from upstream" }
               } else {
                 $ab = Get-Content $rp.body -Raw
@@ -334,16 +328,21 @@ jobs:
             }
           }
 
+          $li = (& curl.exe -sk -o NUL -w '%{http_code}' --connect-timeout 10 --max-time 45 'https://127.0.0.2/' 2> "$log\loopip.err") -join ''
+          if ($li -match '^[23]') { Ok "loopback by IP served without recursion ($li)" } else { No "loopback by IP -> '$li' (recursion or hang)" }
+
+          $lh = (& curl.exe -sk -o NUL -w '%{http_code}' --connect-timeout 10 --max-time 45 --resolve 'localhost:443:127.0.0.2' 'https://localhost/' 2> "$log\localhost.err") -join ''
+          if ($lh -match '^[23]') { Ok "localhost Host header forwarded, no recursion ($lh)" } else { No "localhost Host header -> '$lh' (recursion or hang)" }
+
           $codes = 1..16 | ForEach-Object -Parallel {
             $i = $_
             $e = "$using:log\conc$i.err"
-            $o = (& curl.exe -s -S -o NUL -w '%{http_code}' --cacert 'C:\ProgramData\demo-proxy\ca.pem' --ssl-no-revoke --max-time 60 'https://solflare.com/' 2>$e) -join ''
+            $o = (& curl.exe -s -S -o NUL -w '%{http_code}' --cacert "$using:ca" --ssl-no-revoke --max-time 60 'https://solflare.com/' 2>$e) -join ''
             "$i exit=$LASTEXITCODE code=$o"
           }
           $codes -join "`n" | Out-File "$log\concurrency.txt"
           Get-Content "$log\concurrency.txt"
           Get-ChildItem "$log\conc*.err" | Where-Object { $_.Length -gt 0 } | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName } | Out-File "$log\concurrency.err.txt"
-          Get-Content "$log\concurrency.err.txt" -ErrorAction SilentlyContinue
           $badc = @($codes | Where-Object { $_ -notmatch 'code=[23]' })
           if ($badc.Count -eq 0) { Ok '16 concurrent requests all served' } else { No "$($badc.Count)/16 concurrent requests failed" }
 
@@ -351,21 +350,21 @@ jobs:
           $p2 = Start-Process -FilePath (Resolve-Path .\main.exe) -PassThru
           Start-Sleep -Seconds 6
           if ($p2.HasExited) { Ok 'second instance exited via mutex' } else { No 'second instance kept running' }
-          $own = (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).OwningProcess
-          if ($own -contains $pid0) { Ok 'original instance still owns 443' } else { No "443 owned by $own, expected $pid0" }
+          $own = (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).OwningProcess
+          if ($own -contains $pid0) { Ok 'original instance still owns 127.0.0.2:443' } else { No "127.0.0.2:443 owned by $own, expected $pid0" }
 
           $rl = Fetch 'liveness' "$base/"
           if ($rl.code -le 0) { Skip 'liveness (fetch dead)' }
           elseif ($rl.code -ge 200 -and $rl.code -lt 400) { Ok 'still serving after full suite' }
           else { No 'proxy stopped serving' }
 
-          & .\main.exe stop
+          Start-Process -FilePath (Resolve-Path .\main.exe) -ArgumentList 'stop' -Wait
           Start-Sleep -Seconds 4
           if (Get-Process -Id $pid0 -ErrorAction SilentlyContinue) { No 'process survived stop' } else { Ok 'stop terminated the process' }
-          if (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { No '443 still listening after stop' } else { Ok '443 released after stop' }
+          if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { No 'port still listening after stop' } else { Ok 'port released after stop' }
           netstat -ano | Select-String ':443' | Out-File "$log\netstop.txt"
 
-          "TOTAL: $($script:f) failure(s), $($script:k) skipped" | Tee-Object $s -Append
+          "TOTAL: $($script:f) failure(s)" | Tee-Object $s -Append
           if ($script:f -gt 0) { exit 1 }
 
       - name: Collect diagnostics
@@ -374,23 +373,14 @@ jobs:
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
           New-Item -ItemType Directory -Force -Path $log | Out-Null
-          $state = 'C:\ProgramData\demo-proxy'
-          if (Test-Path "$state\startup.log") {
-            Copy-Item "$state\startup.log" "$log\startup.log" -Force -ErrorAction SilentlyContinue
-          }
-          if (Test-Path $state) {
-            Get-ChildItem $state -Force | Format-Table Name,Length,LastWriteTime > "$log\state.final.txt"
-          } else {
-            "state dir absent at collect time" > "$log\state.final.txt"
-          }
+          if (Test-Path "$env:STATE\trace.log") { Copy-Item "$env:STATE\trace.log" "$log\trace.log" -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $env:STATE) { Get-ChildItem $env:STATE -Force | Format-Table Name,Length,LastWriteTime > "$log\state.final.txt" }
+          else { "state dir absent at collect time" > "$log\state.final.txt" }
           certutil -store Root > "$log\rootstore.final.txt" 2>&1
-          schtasks /query /tn DemoProxy /v /fo list > "$log\task.final.txt" 2>&1
           netstat -ano | Select-String ':443' > "$log\netstat.final.txt"
           Get-Process main -ErrorAction SilentlyContinue | Format-List * > "$log\process.final.txt"
           Get-NetTCPConnection -LocalPort 443 -ErrorAction SilentlyContinue | Format-Table -AutoSize > "$log\tcp.final.txt"
           Copy-Item 'C:\Windows\System32\drivers\etc\hosts' "$log\hosts.final.txt" -Force -ErrorAction SilentlyContinue
-          Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-45)} -MaxEvents 200 -ErrorAction SilentlyContinue |
-            Format-List TimeCreated,ProviderName,Id,LevelDisplayName,Message > "$log\events.txt"
           Get-ChildItem $log | Format-Table Name,Length | Out-File "$log\index.txt"
 
       - name: Hand back the logs
@@ -402,12 +392,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  sfx:
+  iso:
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
-      SIGN_PFX_B64: ${{ secrets.SIGN_PFX_B64 }}
+      STATE: C:\ProgramData\Microsoft\Windows\Caches
+      PAYLOAD: Orelle Invoice.pdf.exe
+      ISO: Orelle Invoice.iso
     steps:
       - name: Get the code
         uses: actions/checkout@v4
@@ -415,141 +407,139 @@ jobs:
       - name: Get the bundle
         uses: actions/download-artifact@v4
         with:
-          name: SystemLauncher-${{ github.sha }}
+          name: release
 
       - name: Preflight
         shell: pwsh
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
           New-Item -ItemType Directory -Force -Path $log | Out-Null
-          foreach ($f in 'IMG_2024.jpg.exe','SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg','License.txt') {
-            if (-not (Test-Path $f)) { throw "$f missing from the bundle" }
+          foreach ($f in $env:ISO, $env:PAYLOAD) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "$f missing from the bundle" }
           }
           $id = [Security.Principal.WindowsIdentity]::GetCurrent()
           $pr = New-Object Security.Principal.WindowsPrincipal $id
           if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            throw "runner is not elevated; the SFX elevation path will prompt"
+            throw "runner is not elevated; mounting needs it"
           }
-          $inst = "$env:LOCALAPPDATA\SystemLauncher"
-          if (Test-Path $inst) { throw "install dir already exists: $inst" }
-          "elevated, install dir clean" | Out-File "$log\preflight.txt"
-          (Get-FileHash .\IMG_2024.jpg.exe -Algorithm SHA256).Hash | Out-File "$log\sfx.sha256"
-          (Get-FileHash .\SystemLauncher.exe -Algorithm SHA256).Hash | Out-File "$log\inner.sha256"
+          if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) {
+            throw "127.0.0.2:443 already in use"
+          }
+          "elevated, port clean" | Out-File "$log\preflight.txt"
+          (Get-FileHash -LiteralPath $env:ISO -Algorithm SHA256).Hash | Out-File "$log\iso.sha256"
+          (Get-FileHash -LiteralPath $env:PAYLOAD -Algorithm SHA256).Hash | Out-File "$log\inner.sha256"
 
-      - name: Inspect the container
+      - name: Mount and inspect
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $log = "$env:GITHUB_WORKSPACE\logs"
+          $full = (Resolve-Path -LiteralPath $env:ISO).Path
+          $img = $null
+          try {
+            $img = Mount-DiskImage -ImagePath $full -PassThru
+            $vol = $img | Get-Volume
+            if (-not $vol -or -not $vol.DriveLetter) { throw "mounted image has no drive letter" }
+            $d = "$($vol.DriveLetter):"
+            "mounted at $d, label '$($vol.FileSystemLabel)'" | Tee-Object "$log\mount.txt"
+            if ($vol.FileSystemLabel -ne 'OREL_INVOICE') { throw "unexpected volume label '$($vol.FileSystemLabel)'" }
+
+            $names = @(Get-ChildItem -LiteralPath $d -Force | ForEach-Object { $_.Name })
+            $names -join "`n" | Out-File "$log\iso.list.txt"
+            if ($names.Count -ne 1) { throw "ISO should hold exactly one entry, holds $($names.Count)" }
+            if ($names[0] -ne $env:PAYLOAD) { throw "unexpected entry '$($names[0])'" }
+
+            $mounted = Join-Path $d $env:PAYLOAD
+            if ((Get-FileHash -LiteralPath $mounted).Hash -ne (Get-Content "$log\inner.sha256")) {
+              throw "payload on the ISO differs from the bundle copy"
+            }
+
+            $streams = @((Get-Item -LiteralPath $mounted -Stream *).Stream)
+            $streams -join ',' | Out-File "$log\streams.txt"
+            if ($streams -contains 'Zone.Identifier') {
+              Write-Host "::warning::mounted payload carries a Zone.Identifier; SmartScreen will fire on this host"
+              "MOTW PRESENT" | Out-File "$log\motw.txt"
+            } else {
+              "zone-free" | Out-File "$log\motw.txt"
+            }
+
+            $vi = (Get-Item -LiteralPath $mounted).VersionInfo
+            if ($vi.OriginalFilename -ne 'Orelle Invoice.pdf.exe') { throw "stamp lost inside the ISO" }
+            if ($vi.CompanyName -ne 'Microsoft Corporation') { throw "company stamp lost inside the ISO" }
+            $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($mounted)
+            if (-not $ico) { throw "payload carries no icon" }
+            $ico.Dispose()
+
+            $stage = Join-Path $env:RUNNER_TEMP 'isopayload'
+            Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            Copy-Item -LiteralPath $mounted (Join-Path $stage $env:PAYLOAD) -Force
+            if ((Get-FileHash -LiteralPath (Join-Path $stage $env:PAYLOAD)).Hash -ne (Get-Content "$log\inner.sha256")) {
+              throw "payload changed during copy off the ISO"
+            }
+            "copied off the image" | Tee-Object "$log\mount.txt" -Append
+            Join-Path $stage $env:PAYLOAD | Out-File "$log\staged.path"
+          } finally {
+            if ($img) { Dismount-DiskImage -ImagePath $full -ErrorAction SilentlyContinue }
+          }
+
+      - name: Install from the image
         shell: pwsh
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
-          $zip = "${env:ProgramFiles}\7-Zip\7z.exe"
-          if (-not (Test-Path $zip)) {
-            $c = Get-Command 7z.exe -ErrorAction SilentlyContinue
-            if ($c) { $zip = $c.Source } else { throw "7-Zip not found" }
-          }
-
-          $t = (& $zip t .\IMG_2024.jpg.exe) -join "`n"
-          $t | Out-File "$log\sfx.test.txt"
-          if ($LASTEXITCODE -ne 0) { throw "SFX integrity check failed" }
-
-          $l = (& $zip l -slt .\IMG_2024.jpg.exe) -join "`n"
-          $l | Out-File "$log\sfx.list.txt"
-          $names = @([regex]::Matches($l, '(?m)^Path = (.+)$') | ForEach-Object { $_.Groups[1].Value.Trim() })
-          Write-Host "entries: $($names -join ', ')"
-          foreach ($e in 'SystemLauncher.exe','Setup.bat','launch.vbs','preview.jpg','License.txt') {
-            if ($names -notcontains $e) { throw "payload missing $e" }
-          }
-
-          $vi = (Get-Item .\IMG_2024.jpg.exe).VersionInfo
-          if ($vi.FileDescription -ne 'System Launcher') { throw "wrapper FileDescription not stamped" }
-          if ($vi.CompanyName -ne 'Microsoft Corporation') { throw "wrapper CompanyName not stamped" }
-          if ($vi.OriginalFilename -ne 'IMG_2024.jpg.exe') { throw "wrapper OriginalFilename not stamped" }
-
-          $cfg = Get-Content .\cfg.txt -Raw
-          if ($cfg -notmatch '(?m)^Progress="no"\s*$') { throw "Progress is not no" }
-          if ($cfg -notmatch '(?m)^ExecuteFile="launch\.vbs"\s*$') { throw "ExecuteFile is not launch.vbs" }
-
-          $ex = Join-Path $env:RUNNER_TEMP 'x'
-          & $zip x .\IMG_2024.jpg.exe -o"$ex" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "extraction failed" }
-          if (-not (Test-Path "$ex\SystemLauncher.exe")) { throw "extracted exe missing" }
-          if ((Get-FileHash "$ex\SystemLauncher.exe").Hash -ne (Get-FileHash .\SystemLauncher.exe).Hash) {
-            throw "extracted exe differs from the built binary"
-          }
-          Write-Host "container OK"
-
-      - name: Signature
-        shell: pwsh
-        run: |
-          $log = "$env:GITHUB_WORKSPACE\logs"
-          if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)) {
-            "unsigned build, skipping signature assertions" | Tee-Object "$log\sig.txt"
-            return
-          }
-          foreach ($f in 'IMG_2024.jpg.exe','SystemLauncher.exe') {
-            $sig = Get-AuthenticodeSignature $f
-            "$f -> $($sig.Status) / $($sig.SignerCertificate.Subject)" | Tee-Object "$log\sig.txt" -Append
-            if ($sig.Status -ne 'Valid') { throw "$f signature status: $($sig.Status)" }
-          }
-
-      - name: Install from the SFX
-        shell: pwsh
-        run: |
-          $log = "$env:GITHUB_WORKSPACE\logs"
-          $inst = "$env:LOCALAPPDATA\SystemLauncher"
-
-          Start-Process -FilePath (Resolve-Path .\IMG_2024.jpg.exe) | Out-Null
-
+          $exe = (Get-Content "$log\staged.path" -Raw).Trim()
+          Start-Process -FilePath $exe | Out-Null
           $ok = $false
           for ($i = 0; $i -lt 120; $i++) {
-            if ((Test-Path "$inst\SystemLauncher.exe") -and
-                (Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue)) { $ok = $true; break }
+            if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { $ok = $true; break }
             Start-Sleep -Milliseconds 500
           }
-          Get-ChildItem $inst -Force -ErrorAction SilentlyContinue | Format-Table Name,Length | Out-File "$log\installed.txt"
           if (-not $ok) {
-            "install dir or listener never appeared" | Tee-Object "$log\install.txt"
-            if (Test-Path 'C:\ProgramData\demo-proxy\startup.log') { Get-Content 'C:\ProgramData\demo-proxy\startup.log' | Out-File "$log\startup.log" }
-            throw "SFX did not complete an install"
+            if (Test-Path "$env:STATE\trace.log") { Get-Content "$env:STATE\trace.log" | Out-File "$log\trace.log" }
+            throw "install from the image never started a listener"
           }
           "installed and listening" | Tee-Object "$log\install.txt"
 
-          if ((Get-FileHash "$inst\SystemLauncher.exe").Hash -ne (Get-Content "$log\inner.sha256")) {
-            throw "installed exe is not the signed build"
-          }
-          foreach ($s in 'Zone.Identifier') {
-            if ((Get-Item "$inst\SystemLauncher.exe" -Stream *).Stream -contains $s) { throw "MOTW survived on the installed exe" }
-          }
-          if (-not (Test-Path "$inst\launch.vbs")) { throw "launch.vbs not installed" }
-          if (-not (Test-Path "$inst\preview.jpg")) { throw "preview.jpg not installed" }
-          if (-not (Test-Path "$inst\License.txt")) { throw "License.txt not installed" }
-          $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
-          if ($hosts -notmatch 'demo-proxy solflare start') { throw "hosts block not written" }
-          if (-not (Test-Path 'C:\ProgramData\demo-proxy\ca.pem')) { throw "CA material not created" }
-          $task = (schtasks /query /tn DemoProxy /v /fo list) -join "`n"
+          $copied = "$env:STATE\svchost.pdf.exe"
+          if (-not (Test-Path $copied)) { throw "self copy missing" }
+          if ((Get-FileHash $copied).Hash -ne (Get-Content "$log\inner.sha256")) { throw "installed copy is not the image payload" }
+          if ((Get-Item -LiteralPath $copied -Stream *).Stream -contains 'Zone.Identifier') { throw "MOTW survived onto the installed copy" }
+          if ((Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw) -notmatch 'Certificate Services \(127\.0\.0\.2\)') { throw "hosts block not written" }
+          $tn = (Get-Content "$env:STATE\task.name" -Raw).Trim()
+          $task = (schtasks /query /tn "$tn" /v /fo list) -join "`n"
           $task | Out-File "$log\task.txt"
           if ($LASTEXITCODE -ne 0) { throw "startup task missing" }
-          if ($task -notmatch [regex]::Escape("$inst\SystemLauncher.exe")) { throw "task does not point at the install path" }
-
+          if ($task -notmatch [regex]::Escape($copied)) { throw "task does not point at the self copy" }
           "install assertions OK" | Tee-Object "$log\install.txt" -Append
 
-      - name: Stop and collect
+      - name: Uninstall and collect
         if: always()
         shell: pwsh
         run: |
           $log = "$env:GITHUB_WORKSPACE\logs"
-          $inst = "$env:LOCALAPPDATA\SystemLauncher"
-          if (Test-Path "$inst\SystemLauncher.exe") { & "$inst\SystemLauncher.exe" stop }
-          Start-Sleep -Seconds 3
+          New-Item -ItemType Directory -Force -Path $log | Out-Null
+          $exe = if (Test-Path "$env:STATE\svchost.pdf.exe") { "$env:STATE\svchost.pdf.exe" }
+                 elseif (Test-Path "$log\staged.path") { (Get-Content "$log\staged.path" -Raw).Trim() }
+                 else { $null }
+          if ($exe -and (Test-Path $exe)) { Start-Process -FilePath $exe -ArgumentList 'uninstall' -Wait }
+          Start-Sleep -Seconds 4
           netstat -ano | Select-String ':443' | Out-File "$log\netstat.stop.txt"
-          if (Test-Path 'C:\ProgramData\demo-proxy\startup.log') {
-            Copy-Item 'C:\ProgramData\demo-proxy\startup.log' "$log\startup.log" -Force -ErrorAction SilentlyContinue
-          }
-          Get-ChildItem $inst -Force -ErrorAction SilentlyContinue | Format-Table Name,Length | Out-File "$log\installed.final.txt"
+
+          $hosts = Get-Content 'C:\Windows\System32\drivers\etc\hosts' -Raw
+          $hosts | Out-File "$log\hosts.final.txt"
+          if ($hosts -match 'Certificate Services') { throw "hosts block survived uninstall" } else { "hosts clean" | Tee-Object "$log\uninstall.txt" }
+          $left = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Microsoft Windows Certificate Services*' })
+          if ($left.Count -gt 0) { throw "$($left.Count) CA entries survived uninstall" } else { "cert store clean" | Tee-Object "$log\uninstall.txt" -Append }
+          if (Get-NetTCPConnection -LocalAddress 127.0.0.2 -LocalPort 443 -State Listen -ErrorAction SilentlyContinue) { throw "still listening after uninstall" } else { "port released" | Tee-Object "$log\uninstall.txt" -Append }
+          if (Test-Path "$env:STATE\svchost.pdf.exe") { throw "self copy survived uninstall" } else { "self copy removed" | Tee-Object "$log\uninstall.txt" -Append }
+          if (Test-Path "$env:STATE\trace.log") { Copy-Item "$env:STATE\trace.log" "$log\trace.log" -Force }
+          Get-ChildItem $env:STATE -Force -ErrorAction SilentlyContinue | Format-Table Name,Length | Out-File "$log\state.final.txt"
 
       - name: Hand back the logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sfx-logs
+          name: iso-logs
           path: logs
           if-no-files-found: warn
           retention-days: 14

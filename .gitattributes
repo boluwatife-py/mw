@@ -1,8 +1,8 @@
 * text=auto
-*.bat  text eol=crlf
 *.rc   text eol=crlf
-*.vbs  text eol=crlf
-*.txt  text eol=crlf
+*.cpp  text eol=crlf
+*.h    text eol=crlf
+*.yml  text eol=lf
 *.ico  binary
 *.jpg  binary
 *.png  binary

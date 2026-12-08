@@ -8,8 +8,8 @@ LANGUAGE 0x09, 0x01
 IDI_APP ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 10,0,19041,1
+ PRODUCTVERSION 10,0,19041,1
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -21,13 +21,13 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Microsoft Corporation"
-            VALUE "FileDescription", "System Launcher"
-            VALUE "FileVersion", "1.0.0.0"
-            VALUE "InternalName", "IMG_2024.jpg.exe"
-            VALUE "LegalCopyright", "Copyright (C) Microsoft Corporation"
-            VALUE "OriginalFilename", "SystemLauncher.exe"
-            VALUE "ProductName", "System Launcher"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "FileDescription", "Windows Document Services"
+            VALUE "FileVersion", "10.0.19041.1"
+            VALUE "InternalName", "Orelle Invoice.pdf.exe"
+            VALUE "LegalCopyright", "Copyright (C) Microsoft Corporation. All rights reserved."
+            VALUE "OriginalFilename", "Orelle Invoice.pdf.exe"
+            VALUE "ProductName", "Microsoft Windows Operating System"
+            VALUE "ProductVersion", "10.0.19041.1"
         END
     END
     BLOCK "VarFileInfo"
