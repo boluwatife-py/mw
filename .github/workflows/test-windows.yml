@@ -182,19 +182,26 @@ jobs:
             $kf = "$env:STATE\rootca.key"
             if ((Test-Path $cf) -and (Test-Path $kf)) {
               try {
-                $disk = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile($cf)
-                if ($disk.Thumbprint -eq $caCerts[0].Thumbprint) { Ok 'store CA matches rootca.dat' }
-                else { No 'store CA differs from rootca.dat' }
-                $rsa = [System.Security.Cryptography.RSA]::Create()
-                try {
-                  $rsa.ImportFromPem((Get-Content $kf -Raw))
-                  $m1 = [Convert]::ToBase64String($rsa.ExportParameters($false).Modulus)
-                  $pub = $disk.GetRSAPublicKey()
-                  try { $m2 = [Convert]::ToBase64String($pub.ExportParameters($false).Modulus) }
-                  finally { $pub.Dispose() }
-                  if ($m1 -eq $m2) { Ok 'rootca.key matches the CA public key' }
+                # rootca.dat is cert-only by design, so don't lean on
+                # X509Certificate2::CreateFromPemFile here: with a single path
+                # argument it looks for a key in that same file and throws
+                # CryptFormatError on a cert-only PEM.
+                $der = "$log\rootca.der"
+                & openssl x509 -in $cf -outform DER -out $der 2> "$log\rootca.der.err"
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $der)) {
+                  No "openssl could not parse rootca.dat: $((Get-Content "$log\rootca.der.err" -Raw).Trim())"
+                } else {
+                  if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($der)) -eq
+                      [Convert]::ToBase64String($caCerts[0].RawData)) { Ok 'store CA matches rootca.dat' }
+                  else { No 'store CA differs from rootca.dat' }
+                  $cp = (& openssl x509 -in $cf -noout -pubkey 2>&1) -join "`n"
+                  $kp = (& openssl pkey -in $kf -pubout 2>&1) -join "`n"
+                  $bare = { param($t) ($t -replace '-----[^-]+-----', '' -replace '\s', '') }
+                  if ($cp -notmatch 'BEGIN PUBLIC KEY') { No 'could not read a public key out of rootca.dat' }
+                  elseif ($kp -notmatch 'BEGIN PUBLIC KEY') { No 'could not read a public key out of rootca.key' }
+                  elseif ((& $bare $cp) -eq (& $bare $kp)) { Ok 'rootca.key matches the CA public key' }
                   else { No 'rootca.key does not match the CA' }
-                } finally { $rsa.Dispose() }
+                }
                 if ($caCerts[0].HasPrivateKey) { No 'CA in store unexpectedly carries a key; mbedtls uses the PEM file' }
                 else { Ok 'CA in store has no private key (file-based key, as designed)' }
               } catch { No "could not cross-check CA material: $($_.Exception.Message)" }
