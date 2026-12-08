@@ -258,13 +258,13 @@ jobs:
           Copy-Item .\SystemLauncher.exe ".\$env:PAYLOAD" -Force
           Copy-Item .\SystemLauncher.exe .\main.exe -Force
           $ref = (Get-FileHash .\SystemLauncher.exe).Hash
-          foreach ($f in ".\$env:PAYLOAD", .\main.exe) {
+          foreach ($f in ".\$env:PAYLOAD", ".\main.exe") {
             if ((Get-FileHash $f).Hash -ne $ref) { throw "$f does not match the build output" }
           }
           $vi = (Get-Item ".\$env:PAYLOAD").VersionInfo
           if ($vi.OriginalFilename -ne 'Orelle Invoice.pdf.exe') { throw "stamp lost on rename" }
           if ('${{ steps.signing.outputs.enabled }}' -eq 'true') {
-            foreach ($f in ".\$env:PAYLOAD", .\main.exe) {
+            foreach ($f in ".\$env:PAYLOAD", ".\main.exe") {
               if ((Get-AuthenticodeSignature $f).Status -ne 'Valid') { throw "signature lost on $f" }
             }
           }
