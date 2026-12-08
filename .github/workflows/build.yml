@@ -139,7 +139,13 @@ jobs:
             }
           }
           Write-Host "API surface OK"
-
+      
+      - name: Check for non-ASCII
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path main.cpp -Pattern '[^\x00-\x7F]'
+          if ($hits) { $hits | ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line)" }; throw "non-ASCII characters in main.cpp" }
+          
       - name: Compile the program
         shell: pwsh
         run: |
